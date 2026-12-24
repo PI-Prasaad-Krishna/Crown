@@ -19,7 +19,7 @@ flowchart TB
   subgraph UI["1. Browser Shell & Stationary Viewport (src/index.html + src/css/style.css)"]
     direction LR
     UI_Chrome["Window Chrome: Tab Strip (Top / Sidebar + Audio Mute) • Omnibox • 3-Dots App Menu • Drag-and-Slide Bookmarks Bar (`»`) • Profile Picker"]
-    UI_Omnibox["Omnibox Tools: Security Padlock & Site Info Popover • Offline SVG QR Code Generator • Command Palette (Ctrl+K)"]
+    UI_Omnibox["Omnibox Tools: Security Padlock & Site Permissions • Password Manager Key Badge • Offline SVG QR Code Generator • Command Palette (Ctrl+K)"]
     UI_Viewport["Stationary Viewport: New Tab Hub | crown:// Views | Dual Split Panes | DevTools Dock"]
     UI_Chrome --- UI_Omnibox --- UI_Viewport
   end
@@ -42,7 +42,7 @@ flowchart TB
     ChildWV["Native Child WebView2 Engine (lib.rs)<br/>Per-Tab Chromium Webviews • Win32 SetWindowRgn Overlay Cutouts • OAuth Popups & InPrivate Isolation"]
     NetShield["WebResourceRequested Network Filter (lib.rs)<br/>OS-Level Ad/Tracker Blocking • DNT & Sec-GPC Headers • YouTube Ad-Payload Stripping"]
     SSRFGuard["SSRF, Port & Anti-DNS-Rebinding Firewall (lib.rs)<br/>Pre/Post-Connect IP Verification (remote_addr) • Blocks Loopback, RFC1918, Link-Local & Unsafe Ports"]
-    Vault["CryptoVault Engine (crypto_vault.rs)<br/>AES-256-GCM Hardware-Backed Vault • VAULT_AAD Context Binding • Atomic 0o600 Writes"]
+    Vault["CryptoVault & OS Auth Engine (crypto_vault.rs + os_auth.rs)<br/>AES-256-GCM v3 AAD Vault (Profile+Level Bound) • Windows Hello / CredUI SID / macOS Touch ID / Linux Polkit Verification • Zero-Exposure Pending Store"]
     CookieJar["Selective Ephemeral Cookie Jar (cookie_jar.rs)<br/>COMPROMISE / TOTAL_WIPE / PERSIST_ALL Modes • Domain Whitelist & Exit Purge"]
     SuggestAPI["fetch_search_suggestions() & fetch_chrome_crx() (lib.rs)<br/>Live OpenSearch Autocomplete & Chrome Web Store CRX3/CRX2 Binary Streamer"]
     NativeDL["download_file_native() & Multi-Window Spawner (lib.rs)<br/>250 MB Chunked Disk Streamer • Frameless Tab Tear-Off & Isolated Incognito Windows"]
@@ -101,7 +101,8 @@ sequenceDiagram
 ### Crown Shield Guard & Cloudflare-Grade Security Hardening
 * **WebView2 `WebResourceRequested` Network Interception & Anti-Adblock Shims**: Outbound subresource requests (`<script>`, `<img>`, `<iframe>`, `fetch`, `XHR`, beacons) are intercepted at the native WebView2 network layer (`ICoreWebView2::AddWebResourceRequestedFilter`) using `ShieldRuntimeState` synced from `shield.js`, serving valid `application/javascript` redirect shims (`shield_mock_response_for_url` / `StaticBytesStream` for `ad_status.js` and `adsbygoogle.js`) alongside `DNT: 1` and `Sec-GPC: 1` header injection, YouTube ad/enforcement payload stripping (`adPlacements`, `playerAds`, `adSlots`, `enforcementMessageViewModel`, `bkaEnforcementMessageViewModel`), interruption toast suppression (`3037019`), and enforcement dialog dismissal with safe playback auto-resume.
 * **Comprehensive IPv4/IPv6 SSRF, Port Firewall & Post-Connect Anti-DNS-Rebinding**: Blocks loopback, RFC 1918 private networks, RFC 6598 shared space, cloud metadata (`169.254.169.254`), IPv4-mapped IPv6 (`::ffff:0:0/96`), IPv6 Unique Local (`fc00::/7`), and Link-Local (`fe80::/10`) across **every intermediate HTTP redirect hop** AND verifies the post-connect socket `remote_addr()` to defeat DNS-rebinding attacks, alongside a native port firewall (`is_unsafe_network_port`) blocking unsafe protocol ports (SSH 22, SMTP 25, DNS 53, Redis 6379, Memcached 11211, MongoDB 27017, MySQL 3306, PostgreSQL 5432).
-* **Cross-Platform Hardware-Backed AES-256-GCM Local Vault (`crypto_vault.rs`)**: Encrypts saved credentials locally using `ring` AES-256-GCM with 96-bit CSPRNG nonces, Additional Authenticated Data (`VAULT_AAD`) context binding, Windows DPAPI master-key sealing (`CROWN-DPAPI-V1:`), directory-scoped macOS Keychain & Linux Secret Service (`CROWN-KEYRING-V1` with `0o600` headless fallback), `Zeroize` memory wiping, shell-only Tauri IPC enforcement (`is_shell_webview_label`), atomic `.tmp` creation, and zero plaintext `localStorage` fallback in Tauri runtime.
+* **Cross-Platform Hardware-Backed AES-256-GCM Password Manager (`crypto_vault.rs` + `os_auth.rs`)**: Full Chrome-style Password Manager (`⋮ → Passwords` / `crown://settings#passwords`, automatic HTTPS login capture with zeroized Rust `PendingCredentialStore`, and exact-origin HTTPS Omnibox Key autofill) encrypted locally with `ring` AES-256-GCM, 96-bit CSPRNG nonces, v3 AAD binding (`crown-vault-v3:<profile_id>:<security_level>`), Windows DPAPI / macOS Keychain / Linux Secret Service master-key sealing, and **per-action native OS user authentication** (Windows Hello / CredUI + `TokenUser` SID verification, macOS `LAContext` Touch ID / Login Password, Linux `/usr/bin/pkcheck` Polkit with PID+start-time+UID) enforced in Rust before every reveal, copy, edit, delete, or security downgrade.
+* **Native OAuth Popup Continuity & Per-Site Popup Controls**: Preserves `window.opener` for vetted Identity Provider popups (Google, Microsoft, Apple, GitHub, Auth0, Discord, Firebase Auth) with per-profile `PopupPermissionState`, authenticated `top_secret` vs `frame_secret` bridge isolation (`NATIVE_POST` bound at init), `"Allow once"` and `"Always allow"` actions on popup-blocked notifications, and an Omnibox padlock Pop-ups toggle while still blocking ads, trackers, and SSRF targets unconditionally.
 * **Selective Ephemeral Cookie Jar (`cookie_jar.rs`)**: Configurable cookie retention modes (`COMPROMISE` whitelist-based default, `TOTAL_WIPE` ephemeral session-only, and `PERSIST_ALL`), domain-level cookie inspection, and automatic purge on browser exit.
 * **Streaming Memory Caps & Anti-Zip-Bomb Guard**: Enforces a fast `Content-Type` check and a strict `5 MB` streaming chunk limit on HTML responses, `250 MB` chunked disk streaming on downloads, and a chunked `512 KB` decompression ceiling when unpacking `.crx`/`.zip` extension archives.
 * **Sub-Resource Ad & Tracker Blocker**: Injects an in-page `fetch` and `XMLHttpRequest` interceptor alongside cosmetic CSS filtering to block third-party ad networks, analytics beacons, and cookie consent barriers.
@@ -233,13 +234,15 @@ Crown/
 │   ├── build.rs                # Native build hook
 │   ├── icons/                  # Production asset suite (.ico, .icns, Android mipmaps)
 │   └── src/
-│       ├── lib.rs              # SSRF/Redirect/DNS-Rebinding guard, Shield proxy, OpenSearch & Downloader
-│       ├── crypto_vault.rs     # Hardware-backed AES-256-GCM local credential vault
+│       ├── lib.rs              # SSRF/Redirect/DNS-Rebinding guard, Shield proxy, Popup/OAuth & Vault IPC
+│       ├── crypto_vault.rs     # Hardware-backed AES-256-GCM v3 AAD vault & zeroized pending store
+│       ├── os_auth.rs          # Native OS user verification (Windows Hello/SID, macOS Touch ID, Linux Polkit)
+│       ├── os_auth_macos.m     # macOS LocalAuthentication Objective-C shim
 │       ├── cookie_jar.rs       # Selective ephemeral cookie policy engine
 │       └── main.rs             # Application entry point
-├── .github/workflows/          # Cross-platform GitHub Actions CI & signed Tauri release builds
-├── docs/                       # Promotional website, interactive workbench & local-first Privacy Policy
-├── test/                       # Mandatory automated production unit test suite (91 JS + 21 Rust tests)
+├── .github/workflows/          # Cross-platform GitHub Actions CI, tag-synced versions & serialized signed releases
+├── docs/                       # Promotional website (dynamic GitHub Releases version/installer hydration) & Privacy Policy
+├── test/                       # Mandatory automated production unit test suite (93 JS + 24 Rust tests)
 │   ├── runner.js               # Zero-dependency sequential test runner (runs on `npm run build`)
 │   ├── setup.js                # Headless DOM & Web API test environment harness
 │   └── unit/                   # Feature & security unit test suites

@@ -705,7 +705,7 @@ Feature: Ultra-Low RAM Hibernation                2        2        0      100.0
 OVERALL PRODUCTION SUITE TOTALS                  86       86        0      100.0%
 ```
 
-In addition to the 86 JS unit tests (`npm test`), the Rust core integration suite (`cargo test` in `src-tauri/`, defined in `src-tauri/tests/core_tests.rs`) validates `ShieldRuntimeConfig` resource blocking, `shield_mock_response_for_url` JS shims, `PopupGuard` gesture/burst rules, native updater progress calculations, SSRF trailing-dot/IPv6-tunnel/port checks, bridge secret verification, `build_shield_injection` XSS breakout escaping, RFC 6265bis `__Host-`/`__Secure-` cookie prefixes, profile ID sanitization, profile-scoped webview labels, and per-profile Hardware Vault isolation (**17 tests**).
+In addition to the 93 JS unit tests (`npm test`), the Rust core integration suite (`cargo test --locked` in `src-tauri/`, defined in `src-tauri/tests/core_tests.rs`) validates `ShieldRuntimeConfig` resource blocking, `shield_mock_response_for_url` JS shims, `PopupGuard` gesture/burst rules, vetted OAuth popup allowlisting, native updater progress calculations, SSRF trailing-dot/IPv6-tunnel/port checks, split `top_secret`/`frame_secret` bridge authentication, `build_shield_injection` XSS breakout escaping, RFC 6265bis `__Host-`/`__Secure-` cookie prefixes, profile ID sanitization, shell-label spoofing resistance, `PendingCredentialStore` window/profile scoping, and v3 AAD Hardware Vault tamper resistance (**24 tests**).
 
 ---
 
@@ -732,9 +732,10 @@ npm run build:desktop
 npm run build:android
 ```
 
-### Tauri Cross-Platform CI, Signed Auto-Updater & Android Packaging:
-- `tauri.conf.json` configures Tauri v2 Ed25519 minisign updater verification (`pubkey`, `createUpdaterArtifacts: true`) targeting GitHub Releases `latest.json`, and `minSdkVersion: 24` for Android.
-- `.github/workflows/ci-and-release.yml` runs locked cross-platform tests (`npm run build` + `cargo test --locked`) on `windows-latest`, `macos-latest`, and `ubuntu-latest` (with D-Bus `gnome-keyring-daemon`) on every push, and builds signed Windows, macOS (`aarch64` & `x86_64`), and Linux installers on `v*` release tags.
+### Tauri Cross-Platform CI, Signed Auto-Updater & Dynamic Website Versioning:
+- `tauri.conf.json` configures Tauri v2 Ed25519 minisign updater verification (`pubkey`, `createUpdaterArtifacts: true`, Windows `installMode: "passive"`) targeting GitHub Releases `latest.json`, and `minSdkVersion: 24` for Android.
+- `.github/workflows/ci-and-release.yml` runs locked cross-platform tests (`npm run build` + `cargo test --locked`) on `windows-latest`, `macos-latest`, and `ubuntu-latest` (with D-Bus `gnome-keyring-daemon`) on every push, and automatically syncs `package.json`, `tauri.conf.json`, and `Cargo.toml` versions from the pushed `v*` Git tag before building serialized (`max-parallel: 1`) signed Windows, macOS (`aarch64` & `x86_64`), and Linux installers + `latest.json`.
+- `docs/js/site.js` dynamically queries `https://api.github.com/repos/PI-Prasaad-Krishna/Crown/releases/latest` (validating asset URLs with strict `new URL()` checks) so the marketing site's version labels and installer links always match the latest published GitHub Release.
 
 ---
 
@@ -784,16 +785,19 @@ Crown Browser incorporates multi-layered defense-in-depth security mitigations a
 
 ### 13.2 Post-Redirect & Anti-DNS-Rebinding Sockets (`SEC-02`)
 - **IPv4/IPv6 & Tunnel Coverage**: `is_restricted_network_host()` normalizes trailing dots (`localhost.`) and `.arpa` domains, blocks `0.0.0.0/8`, `198.18.0.0/15`, RFC 1918, `100.64.0.0/10`, `169.254.0.0/16`, IPv4-mapped/compatible IPv6, NAT64 (`64:ff9b::/96`), 6to4 private addresses, Teredo (`2001::/32`), ULA (`fc00::/7`), Link-Local (`fe80::/10` including `%zone`), and extended dangerous ports (`445`, `1080`, `2375`, `2376`, `5900`, `5985–5986`, `6000–6063`, `9222`, `9229`, etc.).
-- **Short-TTL DNS Verification & Socket Check**: `VERIFIED_PUBLIC_HOSTS` uses a 60-second TTL cache, intermediate HTTP redirects resolve & verify IPs in `build_ssrf_safe_redirect_policy()`, child WebView2 `on_navigation` / `on_new_window` enforce embedded-credential + port + host checks, and `resp.remote_addr()` is verified post-handshake.
+- **Short-TTL Fail-Closed DNS Verification & Socket Check**: `VERIFIED_PUBLIC_HOSTS` uses a 5-second TTL cache, DNS failures fail closed, intermediate HTTP redirects resolve & verify IPs in `build_ssrf_safe_redirect_policy()`, child WebView2 `on_navigation` / `on_new_window` enforce embedded-credential + port + host checks, and `resp.remote_addr()` is verified post-handshake.
 
-### 13.3 IPC Parameter Sanitation (`SEC-03`)
+### 13.3 OS-Authenticated Password Manager & Vault Hardening (`SEC-03`)
+- **Zero-Exposure Vault IPC & v3 AEAD AAD**: `vault_list_entries` returns metadata summaries only (zero plaintext secrets in JS memory); `vault.enc` binds `version`, `profile_id`, and `security_level` into the AES-256-GCM AAD (`crown-vault-v3:<profile_id>:<security_level>`) with `Mutex`-serialized writes and randomized atomic `.tmp` suffixes.
+- **Per-Action Native OS Verification (`os_auth.rs`)**: `vault_reveal_entry`, `vault_update_entry`, `vault_delete_entry`, overwriting saves, downgrading `HARDWARE_WITH_BIOMETRIC`, and deleting profiles with saved passwords require live OS verification (Windows Hello `UserConsentVerifier` with CredUI + `LogonUserW` `TokenUser` SID check fallback, macOS `LAContext` Touch ID / login password, Linux `/usr/bin/pkcheck` with `pid,starttime,uid`).
+- **TOCTOU-Safe HTTPS Autofill & Scoped Pending Capture**: Captured login credentials stay in Rust's zeroized `PendingCredentialStore` scoped to `(window_label, profile_id)` (never sent to shell JS); `vault_autofill_entry` verifies exact `https://` origin match before and after OS authentication, verifies `window.location.origin` synchronously in-page, and refuses hidden password inputs or Incognito windows.
 - `open_new_window` validates `initial_url` prior to spawning a new WebviewWindow: caps the string length at 2048 bytes, strips control characters, and enforces a strict whitelist of schemes (`crown://`, `http://`, `https://`).
-- Vault CRUD calls (`Storage.getVaultCredentials`, `saveVaultCredential`, `deleteVaultCredential`) never degrade to plaintext `localStorage` caches when running inside native Tauri IPC, and `crown://settings` keeps decrypted passwords in an in-memory closure `Map` rather than `data-*` DOM attributes.
+- Vault operations purge legacy plaintext `localStorage` caches on startup and refuse Incognito access in both Rust and JS.
 
-### 13.4 Frame Bridge Origin Authentication & Injection Hardening (`SEC-04`)
-- **Native Child WebView2 Per-Instance Bridge Secret**: Each child WebView2 receives a 128-bit random `BRIDGE_SECRET` (`generate_bridge_secret()`) injected into a closure alongside non-writable/non-configurable `window.__crownAllowPopupOnce` and `window.__crownUpdateSettings` hooks; `WebMessageReceived` validates tokens in constant time via `verify_bridge_message()` and whitelists zoom actions (`in`, `out`, `reset`).
-- **Cross-Platform Keyring Sealing & IPC Caller Boundary**: `crypto_vault.rs` uses Windows DPAPI (`CROWN-DPAPI-V1:`), directory-scoped macOS Keychain & Linux Secret Service (`keyring_account_for_dir`), atomic `0o600` temp file creation (`create_new`), and error-path plaintext zeroization. Privileged backend commands in `lib.rs` enforce `is_shell_webview_label` (`"shell"` / `"*-shell"`) so untrusted child tab webviews (`*-p-*-tab-*`) can never call native vault, filesystem, or updater APIs.
-- **Authenticated `postMessage` & XSS/Prototype Defenses**: Parent shell `message` handling requires `e.isTrusted`, authenticates `e.source` exclusively against registered `iframe.contentWindow` instances with `tabId` equality checks, throttles/shields `crown:page-open-new-tab`, escapes `<script>` / `<style>` closing tags case-insensitively and JSON-quotes `base_url` / `CROWN_TAB_ID` inside `build_shield_injection()`, validates image/favicon URLs via `Storage.isSafeImageUrl()` and dropped links via `Storage.extractDroppedSafeUrl()`, sanitizes parsed extension/bookmark JSON via `Storage.sanitizeParsedJson()` and custom search URLs via `_sanitizeCustomSearchUrl()`, enforces ZIP entry/total decompression budgets in `_readZipTextFiles()`, and eliminates inline `onerror` attributes.
+### 13.4 Split Bridge Secrets, Quote-Escaping & Origin Hardening (`SEC-04`)
+- **Dual Per-Instance Bridge Secrets (`top_secret` vs `frame_secret`)**: Each child WebView2 receives a top-frame-only `top_secret` (for URL sync, zoom, pointerdown, and login capture) and a separate `frame_secret` for subframes (gesture and popup-blocked only), binding `window.chrome.webview.postMessage` once at init startup (`NATIVE_POST`) before page scripts can hook it. `msg_handler` verifies `args.Source()` matches top-level `wv.url()` origin and validates same-origin invariants on `crown:url:`.
+- **Cross-Platform Keyring Sealing & IPC Caller Boundary**: `crypto_vault.rs` uses Windows DPAPI (`CROWN-DPAPI-V1:`), directory-scoped macOS Keychain & Linux Secret Service (`keyring_account_for_dir`), atomic `0o600` temp file creation (`create_new`), and `Drop` zeroization. Privileged backend commands enforce strict `is_shell_webview_label` matching (`shell` / `crown-win-*-shell` / `incognito-*-shell`, rejecting `-p-` child webviews).
+- **Complete HTML Quote Escaping & Sandbox Integrity**: `_escape()` in `app.js` / `internal-views.js` and `escapeHtml()` in `lib.rs` escape `&`, `<`, `>`, `"`, and `'`; untrusted `iframe.srcdoc` frames strip `allow-same-origin` and `.pdf` fallback frames never strip `sandbox`; `crown:page-url-change` `postMessage` enforces `e.origin` verification.
 
 ### 13.5 Incognito Isolation, Sandboxed PDFs & Media Validation (`SEC-05`)
 - Custom wallpapers cannot be saved to persistent `localStorage` when running in Incognito mode.

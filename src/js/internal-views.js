@@ -475,6 +475,10 @@ export const InternalViews = {
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               <span>Shields &amp; privacy</span>
             </button>
+            <button class="settings-nav-item" data-section="passwords">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+              <span>Passwords</span>
+            </button>
             <button class="settings-nav-item" data-section="site-settings">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
               <span>Site settings</span>
@@ -521,7 +525,7 @@ export const InternalViews = {
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               <div class="settings-about-meta">
                 <span>About Crown</span>
-                <small>v1.0.0</small>
+                <small>v${this._escape(window.crown?.getUpdateState?.()?.currentVersion || '1.1.0')}</small>
               </div>
             </button>
           </div>
@@ -992,13 +996,44 @@ export const InternalViews = {
             </div>
 
             <div class="settings-card-divider"></div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-title">Crown Password Manager &amp; Local Vault</div>
+                <div class="settings-row-desc">Manage AES-256-GCM encrypted passwords, OS-authenticated reveal/delete, and autofill rules.</div>
+              </div>
+              <button class="settings-outline-btn" id="open-passwords-section-btn">Manage Passwords →</button>
+            </div>
+          </div>
+        </section>
 
-            <!-- Hardware-Backed Hybrid Local Vault (Zero-Knowledge) -->
+        <!-- PASSWORDS & ENCRYPTED LOCAL VAULT SECTION -->
+        <section class="settings-section-block" data-section-id="passwords" data-keywords="passwords password manager vault autofill credentials reveal delete biometric windows hello touch id encryption aes dpapi keyring">
+          <div class="settings-section-header-row">
+            <div>
+              <h2 class="settings-section-heading" style="margin:0 0 4px;">Password Manager</h2>
+              <p class="settings-section-sub">Zero-cloud, AES-256-GCM encrypted local vault sealed with your OS hardware key (DPAPI / Keychain / Secret Service). Revealing, copying, editing, or deleting any password requires OS authentication.</p>
+            </div>
+          </div>
+
+          <div class="settings-card" style="margin-bottom:16px;">
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-title">Offer to save passwords</div>
+                <div class="settings-row-desc">Prompt to encrypt and store login credentials when signing into HTTPS websites (always disabled in Incognito).</div>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-offer-save-passwords-toggle" ${s.offerSavePasswords !== false ? 'checked' : ''} />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+
+            <div class="settings-card-divider"></div>
+
             <div class="settings-row settings-row-top">
               <div class="settings-row-info">
-                <div class="settings-row-title">Hardware-Backed Hybrid Local Vault</div>
+                <div class="settings-row-title">OS Verification Policy</div>
                 <div class="settings-row-desc">
-                  Zero-cloud, zero-knowledge local cryptographic credential vault. Keys are derived from device hardware (TPM / DPAPI / TEE) and encrypted with authenticated AES-256-GCM.
+                  Revealing, copying, editing, or deleting saved passwords in Settings always requires OS authentication (biometrics or device password). Choose whether website autofill also prompts for OS verification.
                 </div>
               </div>
             </div>
@@ -1007,36 +1042,61 @@ export const InternalViews = {
               <label class="settings-radio-option">
                 <input type="radio" name="vaultSecurityLevel" value="HARDWARE_ONLY" ${(!s.vaultSecurityLevel || s.vaultSecurityLevel === 'HARDWARE_ONLY') ? 'checked' : ''} />
                 <div class="settings-radio-text">
-                  <div class="settings-radio-title">Hardware Key Only (Default)</div>
-                  <div class="settings-radio-desc">Transparently decrypts vault records using platform hardware key with automatic stack memory zeroization.</div>
+                  <div class="settings-radio-title">OS Auth for Management + Seamless HTTPS Autofill (Default)</div>
+                  <div class="settings-radio-desc">Requires OS authentication for every reveal, copy, edit, or delete. Clicking the Omnibox key fills exact-origin HTTPS logins seamlessly.</div>
                 </div>
               </label>
               <label class="settings-radio-option">
                 <input type="radio" name="vaultSecurityLevel" value="HARDWARE_WITH_BIOMETRIC" ${s.vaultSecurityLevel === 'HARDWARE_WITH_BIOMETRIC' ? 'checked' : ''} />
                 <div class="settings-radio-text">
-                  <div class="settings-radio-title">Hardware Key + Biometric Verification</div>
-                  <div class="settings-radio-desc">Requires OS biometric (Windows Hello / Touch ID / Device PIN) confirmation before processing credential requests.</div>
+                  <div class="settings-radio-title">Strict: OS Auth for Management AND Every Autofill</div>
+                  <div class="settings-radio-desc">Requires OS authentication (biometrics or device password) before filling credentials into websites as well.</div>
                 </div>
               </label>
             </div>
+          </div>
 
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:14px;margin-bottom:8px;">
-              <div style="font-size:13px;font-weight:600;color:#fff;">Saved Passwords &amp; Vault Records</div>
-              <button class="settings-outline-btn" id="open-add-vault-cred-btn">+ Add Credential</button>
-            </div>
-
-            <div class="settings-inline-form hidden" id="add-vault-cred-form" style="background:#131418;border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
-              <input type="text" id="vault-cred-origin" class="settings-text-input" placeholder="Website / Domain (e.g. https://github.com)" />
-              <input type="text" id="vault-cred-username" class="settings-text-input" placeholder="Username / Email" />
-              <input type="password" id="vault-cred-secret" class="settings-text-input" placeholder="Password / Secret" />
-              <div style="display:flex;gap:8px;justify-content:flex-end;">
-                <button class="settings-outline-btn" id="cancel-add-vault-cred-btn">Cancel</button>
-                <button class="settings-gold-btn" id="save-add-vault-cred-btn">Save to Vault</button>
+          <div class="settings-card" style="margin-bottom:16px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <div style="font-size:14px;font-weight:600;color:#fff;">Saved Passwords</div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <input type="text" id="vault-search-input" class="settings-text-input" style="width:210px;padding:6px 10px;font-size:12px;" placeholder="Filter sites or usernames..." autocomplete="off" />
+                <button class="settings-outline-btn" id="open-add-vault-cred-btn">+ Add Password</button>
               </div>
             </div>
 
-            <div id="vault-credentials-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px;">
-              <div class="settings-empty-subtext" id="vault-loading-placeholder">Loading vault records...</div>
+            <div class="settings-inline-form hidden" id="add-vault-cred-form" style="background:#131418;border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:12px;margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+              <input type="text" id="vault-cred-origin" class="settings-text-input" placeholder="Website URL (e.g. https://github.com)" autocomplete="off" />
+              <input type="text" id="vault-cred-username" class="settings-text-input" placeholder="Username / Email" autocomplete="off" />
+              <input type="password" id="vault-cred-secret" class="settings-text-input" placeholder="Password" autocomplete="new-password" />
+              <div style="display:flex;gap:8px;justify-content:flex-end;">
+                <button class="settings-outline-btn" id="cancel-add-vault-cred-btn">Cancel</button>
+                <button class="settings-gold-btn" id="save-add-vault-cred-btn">Encrypt &amp; Save</button>
+              </div>
+            </div>
+
+            <div id="vault-credentials-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:6px;">
+              <div class="settings-empty-subtext" id="vault-loading-placeholder">Loading encrypted vault...</div>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-row settings-row-top" style="padding-bottom:6px;">
+              <div class="settings-row-info">
+                <div class="settings-row-title">Declined Sites (Never Saved)</div>
+                <div class="settings-row-desc">Websites where you chose "Never" when asked to save a password.</div>
+              </div>
+            </div>
+            <div id="vault-never-save-list" style="display:flex;flex-direction:column;gap:6px;">
+              ${(Array.isArray(s.passwordNeverSaveSites) && s.passwordNeverSaveSites.length > 0)
+                ? s.passwordNeverSaveSites.map(orig => `
+                  <div class="cookie-domain-row">
+                    <span class="cookie-domain-name">${this._escape(orig)}</span>
+                    <button class="whitelist-remove-btn vault-remove-never-btn" data-origin="${this._escape(orig)}" title="Remove from Never Saved">✕</button>
+                  </div>
+                `).join('')
+                : '<div class="settings-empty-subtext">No sites declined.</div>'
+              }
             </div>
           </div>
         </section>
@@ -1872,16 +1932,47 @@ export const InternalViews = {
       });
     });
 
-    // Vault Security Level
+    // Jump shortcut from Shields & Privacy to Passwords section
+    rootEl.querySelector('#open-passwords-section-btn')?.addEventListener('click', () => {
+      const pwNav = document.querySelector('.settings-nav-item[data-section="passwords"]');
+      if (pwNav) pwNav.click();
+    });
+
+    // Offer to save passwords toggle
+    rootEl.querySelector('#set-offer-save-passwords-toggle')?.addEventListener('change', (e) => {
+      saveAndSync(
+        { offerSavePasswords: e.target.checked },
+        `Password save prompts ${e.target.checked ? 'enabled' : 'disabled'}`
+      );
+    });
+
+    // Vault Security Level (downgrading prompts for OS auth inside Rust)
     rootEl.querySelectorAll('input[name="vaultSecurityLevel"]').forEach(radio => {
       radio.addEventListener('change', async (e) => {
         const val = e.target.value;
-        await Storage.setVaultSecurityLevel(val);
-        window.crown?.showToast(`Vault security level set to ${val}`);
+        try {
+          await Storage.setVaultSecurityLevel(val);
+          window.crown?.showToast(`Vault protection set to ${val === 'HARDWARE_WITH_BIOMETRIC' ? 'Strict (OS Auth on Autofill)' : 'Standard (OS Auth on Management)'}`);
+        } catch (err) {
+          window.crown?.showToast(String(err || 'Authentication required to change vault security'), 'error');
+          refreshFn(searchInput?.value || '');
+        }
       });
     });
 
-    // Vault Credentials Management
+    // Declined "Never Save" sites removal
+    rootEl.querySelectorAll('.vault-remove-never-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const origin = btn.dataset.origin;
+        if (origin) {
+          Storage.removeNeverSavePasswordOrigin(origin);
+          window.crown?.showToast(`Removed ${origin} from declined sites`);
+          refreshFn(searchInput?.value || '');
+        }
+      });
+    });
+
+    // Vault Credentials Management (Zero-exposure metadata list; per-action OS authentication in Rust)
     const addCredForm = rootEl.querySelector('#add-vault-cred-form');
     rootEl.querySelector('#open-add-vault-cred-btn')?.addEventListener('click', () => {
       addCredForm?.classList.toggle('hidden');
@@ -1897,81 +1988,204 @@ export const InternalViews = {
       const username = (rootEl.querySelector('#vault-cred-username')?.value || '').trim();
       const secret = (rootEl.querySelector('#vault-cred-secret')?.value || '').trim();
       if (!origin || !secret) {
-        window.crown?.showToast('Origin URL and Secret are required', 'error');
+        window.crown?.showToast('Website URL and Password are required', 'error');
         return;
       }
-      await Storage.saveVaultCredential({ origin, username, secret });
-      window.crown?.showToast('Credential encrypted and saved to hardware vault');
-      refreshFn(searchInput?.value || '');
+      try {
+        await Storage.saveVaultCredential({ origin, username, secret });
+        window.crown?.showToast('Password encrypted (AES-256-GCM) and saved to local vault');
+        refreshFn(searchInput?.value || '');
+      } catch (err) {
+        window.crown?.showToast(String(err || 'Unable to save credential'), 'error');
+      }
     });
 
-    // Populate vault records asynchronously (keep plaintext secrets in memory, never in DOM attributes)
-    Storage.getVaultCredentials().then(creds => {
+    const renderVaultList = (allCreds, filterText = '') => {
       const container = rootEl.querySelector('#vault-credentials-list');
       if (!container) return;
+      const fq = String(filterText || '').trim().toLowerCase();
+      const creds = fq
+        ? allCreds.filter(c => (c.origin || '').toLowerCase().includes(fq) || (c.username || '').toLowerCase().includes(fq))
+        : allCreds;
+
       if (!creds || creds.length === 0) {
-        container.innerHTML = '<div class="settings-empty-subtext">No credentials saved in hardware vault.</div>';
+        container.innerHTML = `<div class="settings-empty-subtext">${fq ? 'No saved passwords match your filter.' : 'No passwords saved in your encrypted local vault yet.'}</div>`;
         return;
       }
-      const secretById = new Map();
-      creds.forEach(c => {
-        if (c && c.id) secretById.set(String(c.id), String(c.secret || ''));
-      });
+
       container.innerHTML = creds.map(c => `
-        <div class="cookie-domain-row" data-cred-id="${this._escape(c.id)}">
-          <div class="cookie-domain-info" style="gap:10px;flex:1;">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <div class="cookie-domain-row vault-cred-row" data-cred-id="${this._escape(c.id)}" data-origin="${this._escape(c.origin)}" data-username="${this._escape(c.username || '')}">
+          <div class="cookie-domain-info" style="gap:10px;flex:1;min-width:0;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--cr-accent-gold)" stroke-width="2" style="flex-shrink:0;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             <span class="cookie-domain-name" style="color:var(--cr-accent-gold);">${this._escape(c.origin)}</span>
-            <span style="color:#a1a1aa;font-size:12px;">${this._escape(c.username || 'No username')}</span>
+            <span style="color:#a1a1aa;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this._escape(c.username || 'No username')}</span>
             <span class="vault-secret-mask" style="font-family:monospace;letter-spacing:2px;font-size:12px;color:#d4d4d8;">••••••••</span>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;">
-            <button class="settings-outline-btn vault-toggle-secret-btn" style="padding:3px 8px;font-size:11px;" title="Reveal / Hide Password">Show</button>
-            <button class="settings-outline-btn vault-copy-secret-btn" style="padding:3px 8px;font-size:11px;" title="Copy Password">Copy</button>
-            <button class="whitelist-remove-btn vault-del-cred-btn" data-cred-id="${this._escape(c.id)}" title="Delete Credential">✕</button>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button class="settings-outline-btn vault-toggle-secret-btn" style="padding:3px 8px;font-size:11px;" title="Authenticate & Reveal Password">Show</button>
+            <button class="settings-outline-btn vault-copy-secret-btn" style="padding:3px 8px;font-size:11px;" title="Authenticate & Copy Password">Copy</button>
+            <button class="settings-outline-btn vault-edit-cred-btn" style="padding:3px 8px;font-size:11px;" title="Edit Credential">Edit</button>
+            <button class="whitelist-remove-btn vault-del-cred-btn" data-cred-id="${this._escape(c.id)}" title="Authenticate & Delete Credential">✕</button>
           </div>
         </div>
       `).join('');
 
       container.querySelectorAll('.vault-toggle-secret-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const row = btn.closest('.cookie-domain-row');
+        let hideTimer = null;
+        btn.addEventListener('click', async () => {
+          const row = btn.closest('.vault-cred-row');
           const credId = row?.dataset.credId;
           const maskEl = row?.querySelector('.vault-secret-mask');
-          if (!maskEl) return;
-          if (maskEl.textContent === '••••••••') {
-            maskEl.textContent = (credId && secretById.get(credId)) || '';
-            btn.textContent = 'Hide';
-          } else {
+          if (!maskEl || !credId) return;
+          if (maskEl.dataset.revealed === '1') {
+            if (hideTimer) clearTimeout(hideTimer);
             maskEl.textContent = '••••••••';
+            maskEl.dataset.revealed = '0';
             btn.textContent = 'Show';
+            return;
+          }
+          btn.disabled = true;
+          try {
+            const secret = await Storage.revealVaultCredential(credId, 'reveal');
+            maskEl.textContent = secret;
+            maskEl.dataset.revealed = '1';
+            btn.textContent = 'Hide';
+            // Auto-hide revealed secret after 30 seconds for shoulder-surfing safety
+            hideTimer = setTimeout(() => {
+              if (maskEl.isConnected) {
+                maskEl.textContent = '••••••••';
+                maskEl.dataset.revealed = '0';
+                btn.textContent = 'Show';
+              }
+            }, 30000);
+          } catch (err) {
+            window.crown?.showToast(String(err || 'OS authentication cancelled'), 'error');
+          } finally {
+            btn.disabled = false;
           }
         });
       });
 
       container.querySelectorAll('.vault-copy-secret-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const row = btn.closest('.cookie-domain-row');
+        btn.addEventListener('click', async () => {
+          const row = btn.closest('.vault-cred-row');
           const credId = row?.dataset.credId;
-          const secret = (credId && secretById.get(credId)) || '';
-          if (secret) {
-            navigator.clipboard.writeText(secret);
-            window.crown?.showToast('Password copied to clipboard');
+          if (!credId) return;
+          btn.disabled = true;
+          try {
+            const secret = await Storage.revealVaultCredential(credId, 'copy');
+            if (secret && navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(secret);
+              window.crown?.showToast('Password copied (clipboard auto-clears in 30s)');
+              setTimeout(() => {
+                navigator.clipboard?.readText?.().then(cur => {
+                  if (cur === secret) navigator.clipboard.writeText('').catch(() => {});
+                }).catch(() => {});
+              }, 30000);
+            }
+          } catch (err) {
+            window.crown?.showToast(String(err || 'OS authentication cancelled'), 'error');
+          } finally {
+            btn.disabled = false;
           }
+        });
+      });
+
+      container.querySelectorAll('.vault-edit-cred-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.vault-cred-row');
+          if (!row) return;
+          const existingEditor = row.nextElementSibling?.classList.contains('vault-inline-edit-row') ? row.nextElementSibling : null;
+          if (existingEditor) {
+            existingEditor.remove();
+            return;
+          }
+          const credId = row.dataset.credId;
+          const origVal = row.dataset.origin || '';
+          const userVal = row.dataset.username || '';
+          const editor = document.createElement('div');
+          editor.className = 'vault-inline-edit-row';
+          editor.innerHTML = `
+            <input type="text" class="settings-text-input vault-edit-origin" value="${this._escape(origVal)}" placeholder="Website URL" />
+            <input type="text" class="settings-text-input vault-edit-user" value="${this._escape(userVal)}" placeholder="Username / Email" />
+            <input type="password" class="settings-text-input vault-edit-secret" placeholder="New password (leave blank to keep current)" autocomplete="new-password" />
+            <div style="display:flex;gap:8px;justify-content:flex-end;">
+              <button type="button" class="settings-outline-btn vault-edit-cancel">Cancel</button>
+              <button type="button" class="settings-gold-btn vault-edit-save">Authenticate &amp; Save</button>
+            </div>
+          `;
+          editor.querySelector('.vault-edit-cancel')?.addEventListener('click', () => editor.remove());
+          editor.querySelector('.vault-edit-save')?.addEventListener('click', async () => {
+            const nextOrig = (editor.querySelector('.vault-edit-origin')?.value || '').trim();
+            const nextUser = (editor.querySelector('.vault-edit-user')?.value || '').trim();
+            const nextSec = editor.querySelector('.vault-edit-secret')?.value || '';
+            if (!nextOrig) {
+              window.crown?.showToast('Website URL is required', 'error');
+              return;
+            }
+            try {
+              await Storage.updateVaultCredential(credId, nextOrig, nextUser, nextSec || null);
+              window.crown?.showToast('Password updated in encrypted vault');
+              refreshFn(searchInput?.value || '');
+            } catch (err) {
+              window.crown?.showToast(String(err || 'OS authentication cancelled'), 'error');
+            }
+          });
+          row.insertAdjacentElement('afterend', editor);
         });
       });
 
       container.querySelectorAll('.vault-del-cred-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
           const id = btn.dataset.credId;
-          if (id) {
+          if (!id) return;
+          btn.disabled = true;
+          try {
             await Storage.deleteVaultCredential(id);
-            window.crown?.showToast('Credential removed from vault');
+            window.crown?.showToast('Password deleted from encrypted vault');
             refreshFn(searchInput?.value || '');
+          } catch (err) {
+            window.crown?.showToast(String(err || 'OS authentication cancelled'), 'error');
+          } finally {
+            btn.disabled = false;
           }
         });
       });
-    });
+    };
+
+    const remaskAllRevealedSecrets = () => {
+      rootEl.querySelectorAll('.vault-secret-mask[data-revealed="1"]').forEach(maskEl => {
+        maskEl.textContent = '••••••••';
+        maskEl.dataset.revealed = '0';
+        const row = maskEl.closest('.vault-cred-row');
+        const toggleBtn = row?.querySelector('.vault-toggle-secret-btn');
+        if (toggleBtn) toggleBtn.textContent = 'Show';
+      });
+    };
+    if (typeof window !== 'undefined') {
+      if (this._vaultMaskBlurHandler) {
+        window.removeEventListener('blur', this._vaultMaskBlurHandler);
+        document.removeEventListener('visibilitychange', this._vaultMaskBlurHandler);
+      }
+      this._vaultMaskBlurHandler = remaskAllRevealedSecrets;
+      window.addEventListener('blur', this._vaultMaskBlurHandler);
+      document.addEventListener('visibilitychange', this._vaultMaskBlurHandler);
+    }
+
+    if (Storage.isIncognitoWindow) {
+      const container = rootEl.querySelector('#vault-credentials-list');
+      if (container) {
+        container.innerHTML = '<div class="settings-empty-subtext">Password Manager is disabled in Incognito windows to keep private sessions isolated.</div>';
+      }
+    } else {
+      Storage.listVaultCredentials().then(creds => {
+        const vaultSearch = rootEl.querySelector('#vault-search-input');
+        renderVaultList(creds, vaultSearch?.value || '');
+        vaultSearch?.addEventListener('input', (e) => {
+          renderVaultList(creds, e.target.value);
+        });
+      });
+    }
 
     // Site Settings — Default Permissions & Per-Site Customizations
     rootEl.querySelectorAll('.set-default-perm-select').forEach(sel => {
@@ -1982,11 +2196,13 @@ export const InternalViews = {
         const defPerms = { ...(s.defaultPermissions || {}) };
         defPerms[perm] = val;
         saveAndSync({ defaultPermissions: defPerms }, `Default ${perm} permission set to ${val}`);
+        if (perm === 'popups') window.crown?.syncPopupPermissionsToNative?.();
       });
     });
 
     rootEl.querySelector('#set-reset-all-site-perms-btn')?.addEventListener('click', () => {
       Storage.resetAllSitePermissions();
+      window.crown?.syncPopupPermissionsToNative?.();
       window.crown?.showToast('All custom site permissions reset to defaults');
       refreshFn(searchInput?.value || '');
     });
@@ -1996,6 +2212,7 @@ export const InternalViews = {
         const origin = btn.dataset.origin;
         if (origin) {
           Storage.resetSitePermissions(origin);
+          window.crown?.syncPopupPermissionsToNative?.();
           window.crown?.showToast(`Reset permissions for ${origin}`);
           refreshFn(searchInput?.value || '');
         }
@@ -2378,8 +2595,11 @@ export const InternalViews = {
   },
 
   _escape(str) {
-    const div = document.createElement('div');
-    div.textContent = str || '';
-    return div.innerHTML;
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 };

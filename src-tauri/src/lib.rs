@@ -1,6 +1,7 @@
 // Crown Browser — Native Rust Core (Ultra-Low RAM Engine, Shield Gateway & Native Downloader)
 pub mod cookie_jar;
 pub mod crypto_vault;
+pub mod os_auth;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -131,7 +132,14 @@ fn is_allowed_shell_navigation(parsed: &Url) -> bool {
     if scheme == "http" || scheme == "https" {
         if let Some(host) = parsed.host_str() {
             let h = host.to_lowercase();
-            return h == "localhost" || h == "127.0.0.1" || h == "tauri.localhost";
+            #[cfg(debug_assertions)]
+            {
+                return h == "localhost" || h == "127.0.0.1" || h == "tauri.localhost";
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                return h == "tauri.localhost";
+            }
         }
     }
     false
@@ -261,14 +269,14 @@ pub fn is_unsafe_network_port(port: u16) -> bool {
     )
 }
 
-const DNS_VERIFY_TTL: Duration = Duration::from_secs(60);
+const DNS_VERIFY_TTL: Duration = Duration::from_secs(5);
 static VERIFIED_PUBLIC_HOSTS: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
 
 fn get_verified_public_hosts() -> &'static RwLock<HashMap<String, Instant>> {
     VERIFIED_PUBLIC_HOSTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-// Cloudflare-grade DNS-resolving SSRF & DNS rebinding guard: verifies resolved IP targets with short TTL
+// Cloudflare-grade DNS-resolving SSRF & DNS rebinding guard: fails closed on DNS errors & uses short TTL
 async fn is_restricted_network_host_async(host: &str) -> bool {
     if is_restricted_network_host(host) {
         return true;
@@ -290,13 +298,13 @@ async fn is_restricted_network_host_async(host: &str) -> bool {
     })
     .await;
 
-    if let Ok(Ok(addrs)) = res {
-        for addr in &addrs {
-            if is_restricted_ip(addr.ip()) {
-                return true;
+    match res {
+        Ok(Ok(addrs)) if !addrs.is_empty() => {
+            for addr in &addrs {
+                if is_restricted_ip(addr.ip()) {
+                    return true;
+                }
             }
-        }
-        if !addrs.is_empty() {
             if let Ok(mut guard) = get_verified_public_hosts().write() {
                 if guard.len() >= 2048 {
                     guard.retain(|_, ts| now.duration_since(*ts) < DNS_VERIFY_TTL);
@@ -305,9 +313,10 @@ async fn is_restricted_network_host_async(host: &str) -> bool {
                     guard.insert(clean_host, now);
                 }
             }
+            false
         }
+        _ => true,
     }
-    false
 }
 
 fn build_ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
@@ -334,22 +343,21 @@ fn build_ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
             }
             let lower = host.trim().trim_end_matches('.').to_lowercase();
             let clean_host = lower.trim_start_matches('[').trim_end_matches(']');
-            let now = Instant::now();
-            let recently_verified = get_verified_public_hosts()
-                .read()
-                .ok()
-                .and_then(|g| g.get(clean_host).copied())
-                .map(|ts| now.duration_since(ts) < DNS_VERIFY_TTL)
-                .unwrap_or(false);
-            if !recently_verified {
-                let port = url.port_or_known_default().unwrap_or(80);
-                if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(clean_host, port)) {
+            let port = url.port_or_known_default().unwrap_or(80);
+            match std::net::ToSocketAddrs::to_socket_addrs(&(clean_host, port)) {
+                Ok(addrs) => {
+                    let mut saw_any = false;
                     for addr in addrs {
+                        saw_any = true;
                         if is_restricted_ip(addr.ip()) {
                             return attempt.error("Redirected host resolved to restricted IP address");
                         }
                     }
+                    if !saw_any {
+                        return attempt.error("Redirected host failed DNS resolution");
+                    }
                 }
+                Err(_) => return attempt.error("Redirected host failed DNS resolution"),
             }
         } else {
             return attempt.error("Redirected URL missing host");
@@ -705,9 +713,12 @@ pub fn build_shield_injection(base_url: &str, shield_enabled: bool, cosmetic_css
   }});
 
   function escapeHtml(str) {{
-    const d = document.createElement('div');
-    d.textContent = str || '';
-    return d.innerHTML;
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }}
 
   function extractArticleContent() {{
@@ -2012,13 +2023,76 @@ fn update_cookie_policy_setting(
 }
 
 #[tauri::command]
-fn update_vault_auth_setting(
+fn get_app_version(webview: tauri::Webview, app: tauri::AppHandle) -> Result<String, String> {
+    require_shell_webview(&webview)?;
+    Ok(app.package_info().version.to_string())
+}
+
+#[cfg(desktop)]
+fn shell_window_hwnd(webview: &tauri::Webview) -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        webview.window().hwnd().ok().map(|h| h.0 as isize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = webview;
+        None
+    }
+}
+
+#[cfg(not(desktop))]
+fn shell_window_hwnd(_webview: &tauri::Webview) -> Option<isize> {
+    None
+}
+
+async fn verify_os_user_for_webview(
+    webview: &tauri::Webview,
+    reason: String,
+) -> Result<(), String> {
+    let hwnd_opt = shell_window_hwnd(webview);
+    #[cfg(desktop)]
+    {
+        tokio::task::spawn_blocking(move || os_auth::verify_user(&reason, hwnd_opt))
+            .await
+            .map_err(|_| "OS authentication task failed".to_string())?
+    }
+    #[cfg(not(desktop))]
+    {
+        os_auth::verify_user(&reason, hwnd_opt)
+    }
+}
+
+fn require_non_incognito(webview: &tauri::Webview) -> Result<(), String> {
+    if webview.window().label().starts_with("incognito-") {
+        Err("Not allowed in Incognito window".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn update_vault_auth_setting(
     webview: tauri::Webview,
     security_level: String,
     vault: tauri::State<'_, crypto_vault::SystemVault>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
-    vault.set_security_level(&security_level);
+    require_non_incognito(&webview)?;
+    let prev = vault.get_security_level();
+    let next = if security_level == "HARDWARE_WITH_BIOMETRIC" {
+        "HARDWARE_WITH_BIOMETRIC"
+    } else {
+        "HARDWARE_ONLY"
+    };
+    if prev == "HARDWARE_WITH_BIOMETRIC" && next != "HARDWARE_WITH_BIOMETRIC" {
+        verify_os_user_for_webview(
+            &webview,
+            "Confirm your identity to change Crown Vault autofill protection".to_string(),
+        )
+        .await?;
+    }
+    vault.set_security_level(next);
     Ok(())
 }
 
@@ -2029,6 +2103,7 @@ fn cookie_whitelist_add(
     cookie_jar: tauri::State<'_, cookie_jar::SystemCookieJar>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
     cookie_jar.add_whitelist_domain(&domain);
     Ok(())
 }
@@ -2040,44 +2115,324 @@ fn cookie_whitelist_remove(
     cookie_jar: tauri::State<'_, cookie_jar::SystemCookieJar>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
     cookie_jar.remove_whitelist_domain(&domain);
     Ok(())
 }
 
 #[tauri::command]
-fn vault_get_entries(
+fn vault_list_entries(
     webview: tauri::Webview,
     profile_id: Option<String>,
     vault: tauri::State<'_, crypto_vault::SystemVault>,
-) -> Result<Vec<crypto_vault::VaultCredential>, String> {
+) -> Result<Vec<crypto_vault::VaultCredentialSummary>, String> {
     require_shell_webview(&webview)?;
-    vault.get_entries_for_profile(profile_id.as_deref())
+    require_non_incognito(&webview)?;
+    vault.list_entries_for_profile(profile_id.as_deref())
 }
 
 #[tauri::command]
-fn vault_save_entry(
+async fn vault_reveal_entry(
     webview: tauri::Webview,
-    entry: crypto_vault::VaultCredential,
+    id: String,
+    purpose: Option<String>,
+    profile_id: Option<String>,
+    vault: tauri::State<'_, crypto_vault::SystemVault>,
+) -> Result<String, String> {
+    require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
+    let summaries = vault.list_entries_for_profile(profile_id.as_deref())?;
+    let target = summaries
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "Credential not found in vault".to_string())?;
+    let verb = match purpose.as_deref() {
+        Some("copy") => "copy",
+        _ => "reveal",
+    };
+    let reason = format!(
+        "Authenticate to {} your saved password for {}",
+        verb, target.origin
+    );
+    verify_os_user_for_webview(&webview, reason).await?;
+    let mut cred = vault.get_entry_secret_for_profile(profile_id.as_deref(), &id)?;
+    let secret = cred.secret.clone();
+    zeroize::Zeroize::zeroize(&mut cred);
+    Ok(secret)
+}
+
+#[tauri::command]
+async fn vault_save_entry(
+    webview: tauri::Webview,
+    mut entry: crypto_vault::VaultCredential,
     profile_id: Option<String>,
     vault: tauri::State<'_, crypto_vault::SystemVault>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
+    // Always generate a fresh server-side ID so caller cannot collide on an existing ID to bypass OS auth
+    entry.id.clear();
+    let norm_origin = crypto_vault::normalize_vault_origin(&entry.origin)?;
+    if vault
+        .find_existing_account_id(profile_id.as_deref(), &norm_origin, &entry.username)
+        .is_some()
+    {
+        let reason = format!(
+            "Authenticate to replace your saved password for {}",
+            norm_origin
+        );
+        verify_os_user_for_webview(&webview, reason).await?;
+    }
     vault.save_entry_for_profile(profile_id.as_deref(), entry)
 }
 
 #[tauri::command]
-fn vault_delete_entry(
+async fn vault_update_entry(
+    webview: tauri::Webview,
+    id: String,
+    origin: String,
+    username: String,
+    secret: Option<String>,
+    profile_id: Option<String>,
+    vault: tauri::State<'_, crypto_vault::SystemVault>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
+    let norm_origin = crypto_vault::normalize_vault_origin(&origin)?;
+    let reason = format!(
+        "Authenticate to update your saved password for {}",
+        norm_origin
+    );
+    verify_os_user_for_webview(&webview, reason).await?;
+    vault.update_entry_for_profile(
+        profile_id.as_deref(),
+        &id,
+        &norm_origin,
+        &username,
+        secret.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn vault_delete_entry(
     webview: tauri::Webview,
     id: String,
     profile_id: Option<String>,
     vault: tauri::State<'_, crypto_vault::SystemVault>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
+    let summaries = vault.list_entries_for_profile(profile_id.as_deref())?;
+    let target = summaries
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "Credential not found in vault".to_string())?;
+    let reason = format!(
+        "Authenticate to delete your saved password for {}",
+        target.origin
+    );
+    verify_os_user_for_webview(&webview, reason).await?;
     vault.delete_entry_for_profile(profile_id.as_deref(), &id)
 }
 
+#[tauri::command]
+async fn vault_commit_pending_save(
+    webview: tauri::Webview,
+    pending_id: String,
+    username_override: Option<String>,
+    profile_id: Option<String>,
+    vault: tauri::State<'_, crypto_vault::SystemVault>,
+    pending_store: tauri::State<'_, crypto_vault::PendingCredentialStore>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
+    let win_label = webview.window().label().to_string();
+    let safe_prof = sanitize_profile_id(profile_id.as_deref())?;
+    let (pending_origin, pending_user) = pending_store
+        .peek_origin_and_user(&pending_id, &win_label, &safe_prof)
+        .ok_or_else(|| "Password save prompt expired or belongs to another profile.".to_string())?;
+    let effective_user = username_override
+        .as_deref()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(pending_user);
+
+    // Updating an existing saved password requires OS authentication
+    if vault
+        .find_existing_account_id(Some(&safe_prof), &pending_origin, &effective_user)
+        .is_some()
+    {
+        verify_os_user_for_webview(
+            &webview,
+            format!("Authenticate to update your saved password for {}", pending_origin),
+        )
+        .await?;
+    }
+
+    let pending = pending_store
+        .take_scoped(&pending_id, &win_label, &safe_prof)
+        .ok_or_else(|| "Password save prompt expired. Please log in again.".to_string())?;
+    let entry = crypto_vault::VaultCredential {
+        id: String::new(),
+        origin: pending.origin.clone(),
+        username: effective_user,
+        secret: pending.secret.clone(),
+        created_at: 0,
+    };
+    vault.save_entry_for_profile(Some(&safe_prof), entry)
+}
+
+#[tauri::command]
+fn vault_dismiss_pending_save(
+    webview: tauri::Webview,
+    pending_id: String,
+    pending_store: tauri::State<'_, crypto_vault::PendingCredentialStore>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    let win_label = webview.window().label().to_string();
+    pending_store.dismiss_scoped(&pending_id, &win_label);
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn vault_get_matching_for_tab(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    tab_id: String,
+    profile_id: Option<String>,
+    vault: tauri::State<'_, crypto_vault::SystemVault>,
+) -> Result<Vec<crypto_vault::VaultCredentialSummary>, String> {
+    require_shell_webview(&webview)?;
+    let win = webview.window();
+    if win.label().starts_with("incognito-") {
+        return Ok(Vec::new());
+    }
+    let safe_prof = sanitize_profile_id(profile_id.as_deref())?;
+    let label = sanitize_profile_webview_label(win.label(), &safe_prof, &tab_id);
+    let current_url = app
+        .get_webview(&label)
+        .and_then(|wv| wv.url().ok().map(|u| u.to_string()))
+        .or_else(|| {
+            webview_url_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&label).cloned())
+        })
+        .unwrap_or_default();
+    if current_url.is_empty() {
+        return Ok(Vec::new());
+    }
+    vault.find_matching_summaries_for_origin(Some(&safe_prof), &current_url)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn vault_autofill_entry(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    tab_id: String,
+    id: String,
+    profile_id: Option<String>,
+    vault: tauri::State<'_, crypto_vault::SystemVault>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    let win = webview.window();
+    if win.label().starts_with("incognito-") {
+        return Err("Autofill is disabled in Incognito windows".to_string());
+    }
+    let safe_prof = sanitize_profile_id(profile_id.as_deref())?;
+    let label = sanitize_profile_webview_label(win.label(), &safe_prof, &tab_id);
+    let wv = app
+        .get_webview(&label)
+        .ok_or_else(|| "Active tab webview not found".to_string())?;
+    let live_url = wv
+        .url()
+        .map_err(|e| e.to_string())?
+        .to_string();
+    let live_origin = crypto_vault::normalize_https_origin(&live_url)?;
+
+    let mut cred = vault.get_entry_secret_for_profile(Some(&safe_prof), &id)?;
+    let cred_origin = crypto_vault::normalize_https_origin(&cred.origin).unwrap_or_default();
+    if cred_origin != live_origin {
+        zeroize::Zeroize::zeroize(&mut cred);
+        return Err("Origin mismatch: refused to autofill credential".to_string());
+    }
+
+    if vault.get_security_level() == "HARDWARE_WITH_BIOMETRIC" {
+        let auth_res = verify_os_user_for_webview(
+            &webview,
+            format!("Authenticate to autofill password for {}", live_origin),
+        )
+        .await;
+        if let Err(e) = auth_res {
+            zeroize::Zeroize::zeroize(&mut cred);
+            return Err(e);
+        }
+        // Re-verify live origin AFTER async OS auth to eliminate TOCTOU navigation hijack
+        let post_url = wv.url().map_err(|e| e.to_string())?.to_string();
+        let post_origin = crypto_vault::normalize_https_origin(&post_url)?;
+        if post_origin != cred_origin {
+            zeroize::Zeroize::zeroize(&mut cred);
+            return Err("Page navigated during authentication; autofill aborted".to_string());
+        }
+    }
+
+    let expected_origin_json = serde_json::to_string(&cred_origin).map_err(|e| e.to_string())?;
+    let mut user_json = serde_json::to_string(&cred.username).map_err(|e| e.to_string())?;
+    let mut pass_json = serde_json::to_string(&cred.secret).map_err(|e| e.to_string())?;
+    zeroize::Zeroize::zeroize(&mut cred);
+
+    let mut fill_js = format!(
+        r#"(function(expectedOrigin, u, p) {{
+  try {{
+    if (!window.location || window.location.origin !== expectedOrigin) return;
+    var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    function setVal(el, val) {{
+      if (!el) return;
+      el.focus();
+      if (setter && setter.set) setter.set.call(el, val);
+      else el.value = val;
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }}
+    var pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(function(el) {{
+      var r = el.getBoundingClientRect();
+      var cs = getComputedStyle(el);
+      return !el.disabled && !el.readOnly && cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity) > 0.05 && r.width > 4 && r.height > 4;
+    }});
+    var pw = pwInputs[0] || null;
+    if (!pw) return;
+    var root = pw.form || document;
+    var userCandidates = Array.from(root.querySelectorAll('input[type="email"], input[autocomplete*="username"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"]')).filter(function(el) {{
+      var r = el.getBoundingClientRect();
+      var cs = getComputedStyle(el);
+      return el !== pw && !el.disabled && !el.readOnly && cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity) > 0.05 && r.width > 4 && r.height > 4;
+    }});
+    var userInput = userCandidates[0] || null;
+    if (userInput && u) setVal(userInput, u);
+    if (p) setVal(pw, p);
+  }} catch (e) {{}}
+}})({expected_origin_json}, {user_json}, {pass_json});"#,
+        expected_origin_json = expected_origin_json,
+        user_json = user_json,
+        pass_json = pass_json
+    );
+    zeroize::Zeroize::zeroize(&mut user_json);
+    zeroize::Zeroize::zeroize(&mut pass_json);
+
+    let eval_res = wv.eval(&fill_js).map_err(|e| e.to_string());
+    zeroize::Zeroize::zeroize(&mut fill_js);
+    eval_res
+}
+
 pub fn is_shell_webview_label(label: &str) -> bool {
-    label == "shell" || label.ends_with("-shell") || (cfg!(not(desktop)) && label == "main")
+    if label == "shell" || (cfg!(not(desktop)) && label == "main") {
+        return true;
+    }
+    (label.starts_with("incognito-") || label.starts_with("crown-win-"))
+        && label.ends_with("-shell")
+        && !label.contains("-p-")
 }
 
 fn require_shell_webview(webview: &tauri::Webview) -> Result<(), String> {
@@ -2241,6 +2596,148 @@ fn popup_guard_for(label: &str) -> Arc<PopupGuard> {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct PopupPermissionConfig {
+    pub default_allow: bool,
+    pub allowed_origins: HashSet<String>,
+    pub blocked_origins: HashSet<String>,
+}
+
+impl PopupPermissionConfig {
+    pub fn is_explicitly_blocked(&self, raw_url: &str) -> bool {
+        crypto_vault::normalize_vault_origin(raw_url)
+            .map(|o| self.blocked_origins.contains(&o))
+            .unwrap_or(false)
+    }
+
+    pub fn is_allowed_for_url(&self, raw_url: &str) -> bool {
+        if let Ok(origin) = crypto_vault::normalize_vault_origin(raw_url) {
+            if self.blocked_origins.contains(&origin) {
+                return false;
+            }
+            if self.allowed_origins.contains(&origin) {
+                return true;
+            }
+        }
+        self.default_allow
+    }
+}
+
+// Per-profile popup permissions (Incognito always evaluates to default-deny)
+pub struct PopupPermissionState(pub Arc<RwLock<HashMap<String, Arc<PopupPermissionConfig>>>>);
+
+impl Default for PopupPermissionState {
+    fn default() -> Self {
+        Self(Arc::new(RwLock::new(HashMap::new())))
+    }
+}
+
+impl PopupPermissionState {
+    pub fn config_for_profile(&self, profile_id: &str) -> Arc<PopupPermissionConfig> {
+        if profile_id == "incognito" {
+            return Arc::new(PopupPermissionConfig::default());
+        }
+        self.0
+            .read()
+            .ok()
+            .and_then(|g| g.get(profile_id).cloned())
+            .unwrap_or_else(|| Arc::new(PopupPermissionConfig::default()))
+    }
+}
+
+#[cfg(desktop)]
+fn webview_frame_secrets() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    static SECRETS: OnceLock<std::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
+    SECRETS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn is_oauth_popup_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").trim_end_matches('.').to_lowercase();
+    let path = url.path().to_lowercase();
+    host == "accounts.google.com"
+        || host == "accounts.youtube.com"
+        || host == "oauth.googleusercontent.com"
+        || host == "login.microsoftonline.com"
+        || host == "login.live.com"
+        || host == "appleid.apple.com"
+        || (host == "github.com" && path.starts_with("/login"))
+        || host.ends_with(".auth0.com")
+        || (host == "discord.com" && path.starts_with("/oauth2"))
+        || ((host.ends_with(".firebaseapp.com") || host.ends_with(".web.app"))
+            && path.starts_with("/__/auth/handler"))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn sync_popup_permissions(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    default_allow: bool,
+    allowed_origins: Vec<String>,
+    blocked_origins: Vec<String>,
+    profile_id: Option<String>,
+    popup_state: tauri::State<'_, PopupPermissionState>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    require_non_incognito(&webview)?;
+    let safe_prof = sanitize_profile_id(profile_id.as_deref())?;
+    let mut allowed_set = HashSet::new();
+    for raw in allowed_origins {
+        if let Ok(norm) = crypto_vault::normalize_vault_origin(&raw) {
+            allowed_set.insert(norm);
+        }
+    }
+    let mut blocked_set = HashSet::new();
+    for raw in blocked_origins {
+        if let Ok(norm) = crypto_vault::normalize_vault_origin(&raw) {
+            allowed_set.remove(&norm);
+            blocked_set.insert(norm);
+        }
+    }
+    let cfg = Arc::new(PopupPermissionConfig {
+        default_allow,
+        allowed_origins: allowed_set,
+        blocked_origins: blocked_set,
+    });
+    if let Ok(mut guard) = popup_state.0.write() {
+        guard.insert(safe_prof.clone(), Arc::clone(&cfg));
+    }
+
+    // Push authenticated site-allow flag to live child webviews belonging to this profile
+    let marker = webview_profile_marker(&safe_prof);
+    for (label, wv) in app.webviews() {
+        if !label.contains(&marker) || label.starts_with("incognito-") {
+            continue;
+        }
+        let Some(frame_secret) = webview_frame_secrets()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&label).cloned())
+        else {
+            continue;
+        };
+        let url_str = wv
+            .url()
+            .ok()
+            .map(|u| u.to_string())
+            .or_else(|| {
+                webview_url_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&label).cloned())
+            })
+            .unwrap_or_default();
+        let allowed = cfg.is_allowed_for_url(&url_str);
+        let secret_json = serde_json::to_string(&frame_secret).unwrap_or_else(|_| "\"\"".to_string());
+        let js = format!(
+            "window.__crownSetPopupSiteAllowed && window.__crownSetPopupSiteAllowed({secret_json}, {});",
+            if allowed { "true" } else { "false" }
+        );
+        let _ = wv.eval(&js);
+    }
+    Ok(())
+}
+
 #[cfg(desktop)]
 #[tauri::command]
 fn allow_popup_once(
@@ -2259,7 +2756,16 @@ fn allow_popup_once(
     let label = sanitize_profile_webview_label(win.label(), &safe_prof, &tab_id);
     popup_guard_for(&label).grant_permit(now_ms());
     if let Some(wv) = app.get_webview(&label) {
-        let _ = wv.eval("window.__crownAllowPopupOnce && window.__crownAllowPopupOnce();");
+        if let Some(frame_secret) = webview_frame_secrets()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&label).cloned())
+        {
+            let secret_json = serde_json::to_string(&frame_secret).unwrap_or_else(|_| "\"\"".to_string());
+            let _ = wv.eval(&format!(
+                "window.__crownAllowPopupOnce && window.__crownAllowPopupOnce({secret_json});"
+            ));
+        }
     }
     Ok(())
 }
@@ -2698,33 +3204,64 @@ pub fn verify_bridge_message<'a>(expected_secret: &str, raw_msg: &'a str) -> Opt
 }
 
 #[cfg(desktop)]
-fn build_popup_guard_script(bridge_secret: &str) -> String {
+fn build_popup_guard_script(bridge_secret: &str, site_popup_allowed: bool) -> String {
     let secret_json = serde_json::to_string(bridge_secret).unwrap_or_else(|_| "\"\"".to_string());
-    POPUP_GUARD_SCRIPT.replace("'__CROWN_BRIDGE_SECRET__'", &secret_json)
+    POPUP_GUARD_SCRIPT
+        .replace("'__CROWN_BRIDGE_SECRET__'", &secret_json)
+        .replace(
+            "__CROWN_SITE_POPUP_ALLOWED__",
+            if site_popup_allowed { "true" } else { "false" },
+        )
 }
 
 // Per-frame anti-popup / anti-popunder script injected into EVERY frame (including third-party iframes)
 // because a child ad iframe that calls window.open / creates <a target=_blank> without a native
-// overrides window.open / anchor / form behaviour there.
+// gesture must be intercepted before spawning unwanted windows, while preserving OAuth popups & user allowlists.
 #[cfg(desktop)]
 const POPUP_GUARD_SCRIPT: &str = r#"(function() {
   if (window.__crownPopupGuard) return;
   window.__crownPopupGuard = true;
   const BRIDGE_SECRET = '__CROWN_BRIDGE_SECRET__';
+  const NATIVE_POST = (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function')
+    ? window.chrome.webview.postMessage.bind(window.chrome.webview)
+    : null;
+  let sitePopupAllowed = __CROWN_SITE_POPUP_ALLOWED__;
   let isYtFrame = false;
   try {
     isYtFrame = /(^|\.)youtube(-nocookie)?\.com$/i.test(window.location.hostname);
   } catch (e) {}
 
   const GESTURE_MS = 2500;
+  const OAUTH_GESTURE_MS = 10000;
   let gesture = { t: 0, ok: false, link: null };
 
   function post(msg) {
     try {
-      if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-        window.chrome.webview.postMessage(BRIDGE_SECRET + ':' + msg);
-      }
+      if (NATIVE_POST) NATIVE_POST(BRIDGE_SECRET + ':' + msg);
     } catch (e) {}
+  }
+
+  function isOAuthTarget(rawUrl) {
+    try {
+      if (!rawUrl) return false;
+      const u = new URL(String(rawUrl), window.location.href);
+      const h = (u.hostname || '').toLowerCase();
+      const p = (u.pathname || '').toLowerCase();
+      return (
+        h === 'accounts.google.com' ||
+        h === 'accounts.youtube.com' ||
+        h === 'oauth.googleusercontent.com' ||
+        h === 'login.microsoftonline.com' ||
+        h === 'login.live.com' ||
+        h === 'appleid.apple.com' ||
+        (h === 'github.com' && p.startsWith('/login')) ||
+        h.endsWith('.auth0.com') ||
+        (h === 'discord.com' && p.startsWith('/oauth2')) ||
+        ((h.endsWith('.firebaseapp.com') || h.endsWith('.web.app')) && p.startsWith('/__/auth/handler'))
+      );
+    } catch (e) {
+      return false;
+    }
   }
 
   function isOverlay(el) {
@@ -2772,8 +3309,8 @@ const POPUP_GUARD_SCRIPT: &str = r#"(function() {
     if (e.key === 'Enter' || e.key === ' ') markGesture(e);
   }, true);
 
-  function gestureFresh() {
-    return gesture.ok && (performance.now() - gesture.t) < GESTURE_MS;
+  function gestureFresh(windowMs) {
+    return gesture.ok && (performance.now() - gesture.t) < (windowMs || GESTURE_MS);
   }
 
   if (isYtFrame) return;
@@ -2786,22 +3323,48 @@ const POPUP_GUARD_SCRIPT: &str = r#"(function() {
 
   try {
     Object.defineProperty(window, '__crownAllowPopupOnce', {
-      value: function() { permitUntil = performance.now() + 15000; },
+      value: function(secret) {
+        if (secret !== BRIDGE_SECRET) return;
+        permitUntil = performance.now() + 15000;
+      },
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+    Object.defineProperty(window, '__crownSetPopupSiteAllowed', {
+      value: function(secret, allowed) {
+        if (secret !== BRIDGE_SECRET) return;
+        sitePopupAllowed = Boolean(allowed);
+      },
       writable: false,
       configurable: false,
       enumerable: false
     });
   } catch (e) {}
 
-  function canOpenPopup() {
+  function canOpenPopup(url) {
     const now = performance.now();
+    if (sitePopupAllowed) {
+      lastOpenAt = now;
+      return true;
+    }
     if (now < permitUntil) {
       permitUntil = 0;
       lastOpenAt = now;
       return true;
     }
-    if (!gestureFresh()) return false;
-    if ((lastOpenAt > 0 && (now - lastOpenAt) < MIN_INTERVAL_MS) || openCount >= MAX_PER_PAGE) {
+    const rateLimited = (lastOpenAt > 0 && (now - lastOpenAt) < MIN_INTERVAL_MS) || openCount >= MAX_PER_PAGE;
+    if (isOAuthTarget(url)) {
+      const uaActive = Boolean(navigator.userActivation && navigator.userActivation.isActive);
+      if ((uaActive || gestureFresh(OAUTH_GESTURE_MS)) && !rateLimited) {
+        lastOpenAt = now;
+        openCount++;
+        gesture.ok = false;
+        return true;
+      }
+      return false;
+    }
+    if (!gestureFresh(GESTURE_MS) || rateLimited) {
       return false;
     }
     lastOpenAt = now;
@@ -2835,12 +3398,25 @@ const POPUP_GUARD_SCRIPT: &str = r#"(function() {
 
   const realOpen = window.open;
   window.open = function(url) {
-    if (canOpenPopup()) {
+    if (canOpenPopup(url)) {
       return realOpen.apply(this, arguments);
     }
     report(url);
     return stubWindow();
   };
+
+  function effectiveTarget(el) {
+    let tgt = (el && el.getAttribute ? (el.getAttribute('target') || '') : '').trim().toLowerCase();
+    if (!tgt) {
+      const base = document.querySelector('base[target]');
+      if (base) tgt = (base.getAttribute('target') || '').trim().toLowerCase();
+    }
+    return tgt;
+  }
+
+  function isNewWindowTarget(tgt) {
+    return Boolean(tgt) && tgt !== '_self' && tgt !== '_parent' && tgt !== '_top';
+  }
 
   function onLinkActivate(e) {
     if (e.type === 'auxclick' && e.button !== 1) return;
@@ -2848,8 +3424,8 @@ const POPUP_GUARD_SCRIPT: &str = r#"(function() {
     const el = raw && raw.nodeType === 1 ? raw : (raw && raw.parentElement ? raw.parentElement : null);
     const a = el && el.closest ? el.closest('a[href], area[href]') : null;
     if (!a) return;
-    const tgt = (a.getAttribute('target') || '').toLowerCase();
-    if (tgt !== '_blank' && tgt !== '_new') return;
+    if (!isNewWindowTarget(effectiveTarget(a))) return;
+    if (sitePopupAllowed) return;
     if (e.isTrusted && performance.now() < permitUntil) {
       permitUntil = 0;
       return;
@@ -2866,8 +3442,7 @@ const POPUP_GUARD_SCRIPT: &str = r#"(function() {
   try {
     const realClick = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function() {
-      const tgt = (this.getAttribute('target') || '').toLowerCase();
-      if ((tgt === '_blank' || tgt === '_new') && (!this.isConnected || this !== gesture.link || !gestureFresh())) {
+      if (!sitePopupAllowed && isNewWindowTarget(effectiveTarget(this)) && (!this.isConnected || this !== gesture.link || !gestureFresh())) {
         report(this.href);
         return;
       }
@@ -2878,13 +3453,24 @@ const POPUP_GUARD_SCRIPT: &str = r#"(function() {
   try {
     const realSubmit = HTMLFormElement.prototype.submit;
     HTMLFormElement.prototype.submit = function() {
-      const tgt = (this.getAttribute('target') || '').toLowerCase();
-      if ((tgt === '_blank' || tgt === '_new') && (!this.isConnected || !gestureFresh())) {
+      if (!sitePopupAllowed && isNewWindowTarget(effectiveTarget(this)) && (!this.isConnected || !gestureFresh())) {
         report(this.action);
         return;
       }
       return realSubmit.apply(this, arguments);
     };
+    if (typeof HTMLFormElement.prototype.requestSubmit === 'function') {
+      const realReqSubmit = HTMLFormElement.prototype.requestSubmit;
+      HTMLFormElement.prototype.requestSubmit = function(submitter) {
+        const subTgt = submitter && submitter.getAttribute ? (submitter.getAttribute('formtarget') || '').trim().toLowerCase() : '';
+        const tgt = subTgt || effectiveTarget(this);
+        if (!sitePopupAllowed && isNewWindowTarget(tgt) && (!this.isConnected || !gestureFresh())) {
+          report(this.action);
+          return;
+        }
+        return realReqSubmit.apply(this, arguments);
+      };
+    }
   } catch (e) {}
 })();"#;
 
@@ -2894,6 +3480,7 @@ fn build_child_webview_init_script(
     extension_js: &str,
     spellcheck: bool,
     bridge_secret: &str,
+    is_incognito: bool,
 ) -> String {
     let ad_json = serde_json::to_string(AD_DOMAINS).unwrap_or_else(|_| "[]".to_string());
     let tracker_json = serde_json::to_string(TRACKER_DOMAINS).unwrap_or_else(|_| "[]".to_string());
@@ -2906,14 +3493,16 @@ fn build_child_webview_init_script(
   if (window.__crownChildInitDone) return;
   window.__crownChildInitDone = true;
   const SHIELD_ON = {shield_enabled};
+  const IS_INCOGNITO = {is_incognito};
   const AD_LIST = {ad_json};
   const TRACKER_LIST = {tracker_json};
   const BRIDGE_SECRET = {bridge_secret_json};
+  const NATIVE_POST = (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function')
+    ? window.chrome.webview.postMessage.bind(window.chrome.webview)
+    : null;
   function postBridge(msg) {{
     try {{
-      if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {{
-        window.chrome.webview.postMessage(BRIDGE_SECRET + ':' + msg);
-      }}
+      if (NATIVE_POST) NATIVE_POST(BRIDGE_SECRET + ':' + msg);
     }} catch (e) {{}}
   }}
   let currentCss = {css_json};
@@ -3905,6 +4494,82 @@ fn build_child_webview_init_script(
       window.addEventListener('hashchange', reportTopUrl, true);
       document.addEventListener('yt-navigate-finish', reportTopUrl, true);
       setTimeout(reportTopUrl, 120);
+
+      // Secure HTTPS top-frame login capture (disabled in Incognito; origin resolved authoritatively in Rust)
+      if (!IS_INCOGNITO && window.location && window.location.protocol === 'https:') {{
+        let __crownLastCapAt = 0;
+        let __crownLoginSeen = false;
+
+        function notifyLoginFormPresence() {{
+          try {{
+            if (__crownLoginSeen) return;
+            const pw = document.querySelector('input[type="password"]');
+            if (pw) {{
+              __crownLoginSeen = true;
+              postBridge('crown:login-form-present');
+            }}
+          }} catch (e) {{}}
+        }}
+
+        function findNearestUsername(root, pwEl) {{
+          const scope = root || document;
+          const candidates = Array.from(scope.querySelectorAll('input[type="email"], input[autocomplete*="username"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[id*="user" i], input[id*="email" i], input[type="text"]')).filter(function(el) {{
+            return el !== pwEl && !el.disabled && el.value && el.value.trim().length > 0 && el.value.trim().length <= 256;
+          }});
+          return candidates.length ? candidates[0].value.trim() : '';
+        }}
+
+        function captureCredentialsFrom(root) {{
+          try {{
+            const now = Date.now();
+            if (now - __crownLastCapAt < 1500) return;
+            const scope = root || document;
+            const pwInputs = Array.from(scope.querySelectorAll('input[type="password"]')).filter(function(el) {{
+              return !el.disabled && el.value && el.value.length >= 1 && el.value.length <= 512;
+            }});
+            if (!pwInputs.length) return;
+            const pwEl = pwInputs[0];
+            const password = String(pwEl.value);
+            const username = findNearestUsername(pwEl.form || scope, pwEl);
+            __crownLastCapAt = now;
+            postBridge('crown:cred-capture:' + JSON.stringify({{ username: username, password: password }}));
+          }} catch (e) {{}}
+        }}
+
+        document.addEventListener('submit', function(e) {{
+          if (e && e.target && e.target.tagName === 'FORM') {{
+            captureCredentialsFrom(e.target);
+          }}
+        }}, true);
+
+        document.addEventListener('keydown', function(e) {{
+          if (e && e.key === 'Enter' && e.target && e.target.tagName === 'INPUT' && e.target.type === 'password') {{
+            captureCredentialsFrom(e.target.form || document);
+          }}
+        }}, true);
+
+        document.addEventListener('click', function(e) {{
+          try {{
+            const btn = e && e.target && e.target.closest ? e.target.closest('button, input[type="submit"], [role="button"]') : null;
+            if (!btn) return;
+            const form = btn.form || (btn.closest ? btn.closest('form') : null);
+            if (form && form.querySelector('input[type="password"]')) {{
+              captureCredentialsFrom(form);
+            }} else if (document.querySelector('input[type="password"]')) {{
+              const txt = ((btn.innerText || btn.value || '') + '').toLowerCase();
+              if (/sign in|log in|login|continue|next|submit/i.test(txt)) {{
+                captureCredentialsFrom(document);
+              }}
+            }}
+          }} catch (err) {{}}
+        }}, true);
+
+        setTimeout(notifyLoginFormPresence, 450);
+        if (typeof MutationObserver !== 'undefined' && document.documentElement) {{
+          const pwObs = new MutationObserver(notifyLoginFormPresence);
+          pwObs.observe(document.documentElement, {{ childList: true, subtree: true }});
+        }}
+      }}
     }}
   }} catch (e) {{}}
 
@@ -3927,6 +4592,7 @@ fn build_child_webview_init_script(
   }}
 }})();"#,
         shield_enabled = shield_enabled,
+        is_incognito = is_incognito,
         ad_json = ad_json,
         tracker_json = tracker_json,
         css_json = css_json,
@@ -4046,25 +4712,45 @@ async fn open_or_navigate_tab_webview(
         if let Some(z) = zoom {
             let _ = existing.set_zoom(z.clamp(0.25, 5.0));
         }
+        let popup_allowed_nav = app
+            .state::<PopupPermissionState>()
+            .config_for_profile(&safe_profile_id)
+            .is_allowed_for_url(parsed.as_str());
         existing.navigate(parsed).map_err(|e| e.to_string())?;
         let css_json = serde_json::to_string(&cosmetic_css).unwrap_or_else(|_| "\"\"".to_string());
         let ext_json = serde_json::to_string(&ext_val).unwrap_or_else(|_| "\"\"".to_string());
+        let frame_sec_json = webview_frame_secrets()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&label).cloned())
+            .and_then(|s| serde_json::to_string(&s).ok())
+            .unwrap_or_else(|| "\"\"".to_string());
         let update_js = format!(
-            "window.__crownUpdateSettings && window.__crownUpdateSettings({css_json}, {ext_json}, {spellcheck_val});"
+            "window.__crownUpdateSettings && window.__crownUpdateSettings({css_json}, {ext_json}, {spellcheck_val}); window.__crownSetPopupSiteAllowed && window.__crownSetPopupSiteAllowed({frame_sec_json}, {popup_allowed_nav});"
         );
         let _ = existing.eval(&update_js);
         return Ok(());
     }
 
-    let bridge_secret = generate_bridge_secret();
+    let top_secret = generate_bridge_secret();
+    let frame_secret = generate_bridge_secret();
+    if let Ok(mut sec_guard) = webview_frame_secrets().lock() {
+        sec_guard.insert(label.clone(), frame_secret.clone());
+    }
+    let popup_perm_arc = Arc::clone(&app.state::<PopupPermissionState>().0);
+    let initial_site_popup_allowed = app
+        .state::<PopupPermissionState>()
+        .config_for_profile(&safe_profile_id)
+        .is_allowed_for_url(parsed.as_str());
     let init_script = build_child_webview_init_script(
         shield_enabled,
         &cosmetic_css,
         &ext_val,
         spellcheck_val,
-        &bridge_secret,
+        &top_secret,
+        incognito,
     );
-    let popup_guard_script = build_popup_guard_script(&bridge_secret);
+    let popup_guard_script = build_popup_guard_script(&frame_secret, initial_site_popup_allowed);
 
     let tab_id_load = tab_id.clone();
     let popup_guard = popup_guard_for(&label);
@@ -4075,6 +4761,12 @@ async fn open_or_navigate_tab_webview(
     let shell_title = webview.clone();
     let tab_id_new = tab_id.clone();
     let shell_new = webview.clone();
+    let label_new = label.clone();
+    let popup_perm_new = Arc::clone(&popup_perm_arc);
+    let popup_perm_load = Arc::clone(&popup_perm_arc);
+    let profile_new = safe_profile_id.clone();
+    let profile_load = safe_profile_id.clone();
+    let frame_secret_load = frame_secret.clone();
 
     let bg_color = if incognito {
         Color(9, 10, 13, 255)
@@ -4119,7 +4811,7 @@ async fn open_or_navigate_tab_webview(
             }
             true
         })
-        .on_page_load(move |_wv, payload| {
+        .on_page_load(move |wv, payload| {
             let state = match payload.event() {
                 PageLoadEvent::Started => {
                     popup_guard_load.reset_page();
@@ -4132,6 +4824,21 @@ async fn open_or_navigate_tab_webview(
                 if let Ok(mut url_guard) = webview_url_cache().lock() {
                     url_guard.insert(label_load.clone(), page_url.clone());
                 }
+                let allowed_for_page = if profile_load == "incognito" {
+                    false
+                } else {
+                    popup_perm_load
+                        .read()
+                        .ok()
+                        .and_then(|g| g.get(&profile_load).cloned())
+                        .map(|c| c.is_allowed_for_url(&page_url))
+                        .unwrap_or(false)
+                };
+                let fsec_json = serde_json::to_string(&frame_secret_load).unwrap_or_else(|_| "\"\"".to_string());
+                let _ = wv.eval(&format!(
+                    "window.__crownSetPopupSiteAllowed && window.__crownSetPopupSiteAllowed({fsec_json}, {});",
+                    if allowed_for_page { "true" } else { "false" }
+                ));
             }
             emit_shell_webview_event(
                 &shell_load,
@@ -4190,17 +4897,13 @@ async fn open_or_navigate_tab_webview(
                     return NewWindowResponse::Deny;
                 }
             }
-            let host = new_url.host_str().unwrap_or("").to_lowercase();
-            let is_oauth_host = host == "accounts.google.com"
-                || host == "login.microsoftonline.com"
-                || host == "login.live.com"
-                || host == "appleid.apple.com"
-                || host == "github.com" && new_url.path().starts_with("/login")
-                || host.ends_with(".auth0.com")
-                || host == "discord.com" && new_url.path().starts_with("/oauth2");
-            if is_oauth_host {
-                return NewWindowResponse::Allow;
-            }
+
+            let source_url = webview_url_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&label_new).cloned())
+                .unwrap_or_default();
+            let source_origin = crypto_vault::normalize_vault_origin(&source_url).unwrap_or_default();
 
             let report = |reason: &str| {
                 emit_shell_webview_event(
@@ -4209,26 +4912,59 @@ async fn open_or_navigate_tab_webview(
                         "type": "popup-blocked",
                         "tabId": tab_id_new,
                         "url": new_url.to_string(),
+                        "sourceOrigin": source_origin,
                         "reason": reason
                     }),
                 );
             };
 
-            // Known ad / tracker destinations are never opened (no override offered).
+            // Known ad / tracker destinations are ALWAYS blocked (even on popup-allowed sites).
             if shield_enabled && !is_blank && evaluate_url_internal(new_url.as_str()).blocked {
                 report("shield");
                 return NewWindowResponse::Deny;
             }
 
-            match popup_guard_new.check(now_ms()) {
-                PopupVerdict::Allow => {}
-                PopupVerdict::NoGesture => {
-                    report("gesture");
-                    return NewWindowResponse::Deny;
+            let profile_cfg = if profile_new == "incognito" {
+                Arc::new(PopupPermissionConfig::default())
+            } else {
+                popup_perm_new
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&profile_new).cloned())
+                    .unwrap_or_else(|| Arc::new(PopupPermissionConfig::default()))
+            };
+
+            let site_blocked = profile_cfg.is_explicitly_blocked(&source_url);
+            let site_allowed = profile_cfg.is_allowed_for_url(&source_url);
+
+            // OAuth / SSO identity provider popups require native window.opener continuity
+            // (still respect explicit site blocklist and require either site allowlist or valid gesture/rate check).
+            if is_oauth_popup_url(&new_url) && !site_blocked {
+                if site_allowed {
+                    return NewWindowResponse::Allow;
                 }
-                PopupVerdict::RateLimited => {
-                    report("rate");
-                    return NewWindowResponse::Deny;
+                // Allow OAuth with 10s gesture window (accounts for async CSRF/PKCE fetch before popup)
+                let now = now_ms();
+                let recent_gesture = popup_guard_new
+                    .last_gesture_ms
+                    .load(Ordering::Relaxed);
+                let has_permit = popup_guard_new.permit_until_ms.load(Ordering::Relaxed) > now;
+                if has_permit || (recent_gesture != 0 && now.saturating_sub(recent_gesture) <= 10_000) {
+                    return NewWindowResponse::Allow;
+                }
+            }
+
+            if !site_allowed {
+                match popup_guard_new.check(now_ms()) {
+                    PopupVerdict::Allow => {}
+                    PopupVerdict::NoGesture => {
+                        report("gesture");
+                        return NewWindowResponse::Deny;
+                    }
+                    PopupVerdict::RateLimited => {
+                        report("rate");
+                        return NewWindowResponse::Deny;
+                    }
                 }
             }
 
@@ -4282,7 +5018,12 @@ async fn open_or_navigate_tab_webview(
         let tab_id_msg = tab_id.clone();
         let label_msg = label.clone();
         let popup_guard_msg = Arc::clone(&popup_guard);
-        let bridge_secret_msg = bridge_secret.clone();
+        let top_secret_msg = top_secret.clone();
+        let frame_secret_msg = frame_secret.clone();
+        let app_msg = app.clone();
+        let profile_msg = safe_profile_id.clone();
+        let win_label_msg = parent_win.label().to_string();
+        let incognito_msg = incognito;
         let _ = child.with_webview(move |platform_wv| {
             unsafe {
                 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -4402,11 +5143,63 @@ async fn open_or_navigate_tab_webview(
                     let Some(args) = args else {
                         return Ok(());
                     };
+                    let mut src_pwstr = PWSTR::null();
+                    let msg_source = if args.Source(&mut src_pwstr).is_ok() {
+                        take_pwstr(src_pwstr)
+                    } else {
+                        String::new()
+                    };
                     let mut msg_pwstr = PWSTR::null();
                     if args.TryGetWebMessageAsString(&mut msg_pwstr).is_ok() {
-                        let raw_msg = take_pwstr(msg_pwstr);
-                        let Some(msg) = verify_bridge_message(&bridge_secret_msg, &raw_msg) else {
+                        let raw_msg = zeroize::Zeroizing::new(take_pwstr(msg_pwstr));
+                        // 1. Frame-level messages (allowed from any frame with frame_secret: gesture & popup-blocked only)
+                        if let Some(fmsg) = verify_bridge_message(&frame_secret_msg, &raw_msg) {
+                            if fmsg == "crown:gesture" {
+                                popup_guard_msg.mark_gesture(now_ms());
+                            } else if fmsg == "crown:gesture-clear" {
+                                popup_guard_msg.clear_gesture();
+                            } else if let Some(blocked_url) = fmsg.strip_prefix("crown:popup-blocked:") {
+                                let src_origin = webview_url_cache()
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&label_msg).cloned())
+                                    .and_then(|u| crypto_vault::normalize_vault_origin(&u).ok())
+                                    .unwrap_or_default();
+                                emit_shell_webview_event(
+                                    &shell_msg,
+                                    serde_json::json!({
+                                        "type": "popup-blocked",
+                                        "tabId": tab_id_msg,
+                                        "url": blocked_url,
+                                        "sourceOrigin": src_origin,
+                                        "reason": "script"
+                                    }),
+                                );
+                            }
                             return Ok(());
+                        }
+                        // 2. Top-level-only privileged messages (requires top_secret, never injected into subframes)
+                        let Some(msg) = verify_bridge_message(&top_secret_msg, &raw_msg) else {
+                            return Ok(());
+                        };
+                        let live_top_url = app_msg
+                            .get_webview(&label_msg)
+                            .and_then(|wv| wv.url().ok().map(|u| u.to_string()))
+                            .or_else(|| {
+                                webview_url_cache()
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&label_msg).cloned())
+                            })
+                            .unwrap_or_default();
+                        let top_origin_matches_source = || -> bool {
+                            match (
+                                crypto_vault::normalize_vault_origin(&live_top_url),
+                                crypto_vault::normalize_vault_origin(&msg_source),
+                            ) {
+                                (Ok(a), Ok(b)) => a == b,
+                                _ => false,
+                            }
                         };
                         if msg == "crown:child-pointerdown" {
                             emit_shell_webview_event(
@@ -4416,20 +5209,67 @@ async fn open_or_navigate_tab_webview(
                                     "tabId": tab_id_msg
                                 }),
                             );
-                        } else if msg == "crown:gesture" {
-                            popup_guard_msg.mark_gesture(now_ms());
-                        } else if msg == "crown:gesture-clear" {
-                            popup_guard_msg.clear_gesture();
-                        } else if let Some(blocked_url) = msg.strip_prefix("crown:popup-blocked:") {
-                            emit_shell_webview_event(
-                                &shell_msg,
-                                serde_json::json!({
-                                    "type": "popup-blocked",
-                                    "tabId": tab_id_msg,
-                                    "url": blocked_url,
-                                    "reason": "script"
-                                }),
-                            );
+                        } else if msg == "crown:login-form-present" && !incognito_msg {
+                            if top_origin_matches_source() {
+                                emit_shell_webview_event(
+                                    &shell_msg,
+                                    serde_json::json!({
+                                        "type": "login-form-present",
+                                        "tabId": tab_id_msg
+                                    }),
+                                );
+                            }
+                        } else if let Some(cap_json) = msg.strip_prefix("crown:cred-capture:") {
+                            if !incognito_msg && top_origin_matches_source() {
+                                #[derive(serde::Deserialize)]
+                                struct CapPayload {
+                                    username: String,
+                                    password: String,
+                                }
+                                if let Ok(mut payload) = serde_json::from_str::<CapPayload>(cap_json) {
+                                    if let Ok(https_origin) = crypto_vault::normalize_https_origin(&live_top_url) {
+                                        let vault_state = app_msg.state::<crypto_vault::SystemVault>();
+                                        let already_saved = vault_state.has_exact_credential(
+                                            Some(&profile_msg),
+                                            &https_origin,
+                                            &payload.username,
+                                            &payload.password,
+                                        );
+                                        if !already_saved && !payload.password.is_empty() && payload.password.len() <= 512 {
+                                            let is_update = vault_state
+                                                .find_existing_account_id(
+                                                    Some(&profile_msg),
+                                                    &https_origin,
+                                                    &payload.username,
+                                                )
+                                                .is_some();
+                                            let pending_store = app_msg.state::<crypto_vault::PendingCredentialStore>();
+                                            let username_for_ui = payload.username.trim().chars().take(128).collect::<String>();
+                                            if let Ok(pending_id) = pending_store.store(
+                                                https_origin.clone(),
+                                                username_for_ui.clone(),
+                                                payload.password.clone(),
+                                                win_label_msg.clone(),
+                                                profile_msg.clone(),
+                                            ) {
+                                                emit_shell_webview_event(
+                                                    &shell_msg,
+                                                    serde_json::json!({
+                                                        "type": "password-save-prompt",
+                                                        "tabId": tab_id_msg,
+                                                        "pendingId": pending_id,
+                                                        "origin": https_origin,
+                                                        "username": username_for_ui,
+                                                        "isUpdate": is_update
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    zeroize::Zeroize::zeroize(&mut payload.password);
+                                    zeroize::Zeroize::zeroize(&mut payload.username);
+                                }
+                            }
                         } else if let Some(dir) = msg.strip_prefix("crown:zoom:") {
                             if matches!(dir, "in" | "out" | "reset") {
                                 emit_shell_webview_event(
@@ -4442,34 +5282,44 @@ async fn open_or_navigate_tab_webview(
                                 );
                             }
                         } else if let Some(raw_url) = msg.strip_prefix("crown:url:") {
-                            if let Ok(parsed_u) = Url::parse(raw_url.trim()) {
-                                let sch = parsed_u.scheme();
-                                let allowed_host = parsed_u
-                                    .host_str()
-                                    .map(|h| !is_restricted_network_host(h))
-                                    .unwrap_or(false);
-                                let allowed_port = parsed_u
-                                    .port()
-                                    .map(|p| !is_unsafe_network_port(p))
-                                    .unwrap_or(true);
-                                if (sch == "http" || sch == "https")
-                                    && parsed_u.username().is_empty()
-                                    && parsed_u.password().is_none()
-                                    && allowed_host
-                                    && allowed_port
-                                {
-                                    let next_url = parsed_u.to_string();
-                                    if let Ok(mut url_guard) = webview_url_cache().lock() {
-                                        url_guard.insert(label_msg.clone(), next_url.clone());
+                            if top_origin_matches_source() {
+                                if let Ok(parsed_u) = Url::parse(raw_url.trim()) {
+                                    let sch = parsed_u.scheme();
+                                    let allowed_host = parsed_u
+                                        .host_str()
+                                        .map(|h| !is_restricted_network_host(h))
+                                        .unwrap_or(false);
+                                    let allowed_port = parsed_u
+                                        .port()
+                                        .map(|p| !is_unsafe_network_port(p))
+                                        .unwrap_or(true);
+                                    let same_origin_as_wv = match (
+                                        crypto_vault::normalize_vault_origin(parsed_u.as_str()),
+                                        crypto_vault::normalize_vault_origin(&live_top_url),
+                                    ) {
+                                        (Ok(a), Ok(b)) => a == b,
+                                        _ => false,
+                                    };
+                                    if (sch == "http" || sch == "https")
+                                        && parsed_u.username().is_empty()
+                                        && parsed_u.password().is_none()
+                                        && allowed_host
+                                        && allowed_port
+                                        && same_origin_as_wv
+                                    {
+                                        let next_url = parsed_u.to_string();
+                                        if let Ok(mut url_guard) = webview_url_cache().lock() {
+                                            url_guard.insert(label_msg.clone(), next_url.clone());
+                                        }
+                                        emit_shell_webview_event(
+                                            &shell_msg,
+                                            serde_json::json!({
+                                                "type": "url-changed",
+                                                "tabId": tab_id_msg,
+                                                "url": next_url
+                                            }),
+                                        );
                                     }
-                                    emit_shell_webview_event(
-                                        &shell_msg,
-                                        serde_json::json!({
-                                            "type": "url-changed",
-                                            "tabId": tab_id_msg,
-                                            "url": next_url
-                                        }),
-                                    );
                                 }
                             }
                         }
@@ -4726,6 +5576,9 @@ async fn close_tab_webview(
     if let Ok(mut guards) = popup_guards().lock() {
         guards.remove(&label);
     }
+    if let Ok(mut secs) = webview_frame_secrets().lock() {
+        secs.remove(&label);
+    }
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.hide();
         let _ = wv.close();
@@ -4766,6 +5619,9 @@ async fn close_profile_webviews(
     }
     if let Ok(mut guards) = popup_guards().lock() {
         guards.retain(|k, _| !k.starts_with(&prefix));
+    }
+    if let Ok(mut secs) = webview_frame_secrets().lock() {
+        secs.retain(|k, _| !k.starts_with(&prefix));
     }
     for (_, wv) in matching {
         let _ = wv.hide();
@@ -5140,6 +5996,15 @@ async fn delete_web_profile_data(
     if safe_id == "default" {
         return Err("Cannot delete the default profile".to_string());
     }
+    if let Ok(existing) = vault.list_entries_for_profile(Some(&safe_id)) {
+        if !existing.is_empty() {
+            verify_os_user_for_webview(
+                &webview,
+                format!("Authenticate to delete profile '{}' and its saved passwords", safe_id),
+            )
+            .await?;
+        }
+    }
     let marker = webview_profile_marker(&safe_id);
     {
         let _lifecycle_guard = webview_lifecycle_lock().lock().await;
@@ -5156,6 +6021,9 @@ async fn delete_web_profile_data(
         }
         if let Ok(mut guards) = popup_guards().lock() {
             guards.retain(|k, _| !k.contains(&marker));
+        }
+        if let Ok(mut secs) = webview_frame_secrets().lock() {
+            secs.retain(|k, _| !k.contains(&marker));
         }
         for (_, wv) in matching {
             let _ = wv.hide();
@@ -5322,7 +6190,18 @@ fn relaunch_app(webview: tauri::Webview, app: tauri::AppHandle) -> Result<(), St
         update.install(&bytes).map_err(|e| e.to_string())?;
     }
 
-    app.restart()
+    #[cfg(target_os = "windows")]
+    {
+        // On Windows MSI/NSIS passive mode, update.install spawns the installer and exits Crown cleanly;
+        // exiting without a competing app.restart() prevents Crown.exe file-lock contention.
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.restart()
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -5353,7 +6232,9 @@ pub fn run() {
 
             app.manage(cookie_jar::SystemCookieJar::new(&app_data_dir));
             app.manage(crypto_vault::SystemVault::new(&app_data_dir));
+            app.manage(crypto_vault::PendingCredentialStore::default());
             app.manage(ShieldRuntimeState::default());
+            app.manage(PopupPermissionState::default());
             #[cfg(desktop)]
             app.manage(PendingUpdateState::default());
 
@@ -5431,14 +6312,22 @@ pub fn run() {
             window_is_maximized,
             window_start_dragging,
             window_close,
+            get_app_version,
             update_cookie_policy_setting,
             update_vault_auth_setting,
             cookie_whitelist_add,
             cookie_whitelist_remove,
-            vault_get_entries,
+            vault_list_entries,
+            vault_reveal_entry,
             vault_save_entry,
+            vault_update_entry,
             vault_delete_entry,
+            vault_commit_pending_save,
+            vault_dismiss_pending_save,
+            vault_get_matching_for_tab,
+            vault_autofill_entry,
             open_or_navigate_tab_webview,
+            sync_popup_permissions,
             allow_popup_once,
             sync_tab_webview,
             tab_webview_action,

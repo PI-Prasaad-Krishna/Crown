@@ -55,6 +55,8 @@ export const Storage = {
       cookiePolicy: 'block-third-party', // 'block-third-party' (default, recommended) | 'block-all' | 'allow-all'
       cookieMode: 'COMPROMISE', // 'COMPROMISE' (Selective Ephemeral RAM by default) | 'TOTAL_WIPE' | 'PERSIST_ALL'
       vaultSecurityLevel: 'HARDWARE_ONLY', // 'HARDWARE_ONLY' | 'HARDWARE_WITH_BIOMETRIC'
+      offerSavePasswords: true,
+      passwordNeverSaveSites: [], // Normalized https:// origins where user chose "Never"
       cookieWhitelist: [], // Whitelisted domains allowed to store persistent cookies in COMPROMISE mode
       clearCookiesOnExit: false,
       startupBehavior: 'newtab', // 'newtab' (default) | 'continue' | 'custom'
@@ -858,7 +860,7 @@ ${itemsHtml}
   isSafeImageUrl(url, maxLen = 8192) {
     if (!url || typeof url !== 'string') return false;
     const trimmed = url.trim();
-    if (!trimmed || trimmed.length > maxLen || /[\x00-\x1f\s]/.test(trimmed)) return false;
+    if (!trimmed || trimmed.length > maxLen || /[\x00-\x1f\s"'<>]/.test(trimmed)) return false;
     if (/^data:image\/(png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
       return true;
     }
@@ -1545,44 +1547,110 @@ ${itemsHtml}
 
   async setVaultSecurityLevel(level) {
     const clean = level === 'HARDWARE_WITH_BIOMETRIC' ? 'HARDWARE_WITH_BIOMETRIC' : 'HARDWARE_ONLY';
-    this.saveSettings({ vaultSecurityLevel: clean });
     if (window.__TAURI_INTERNALS__?.invoke) {
-      try {
-        await window.__TAURI_INTERNALS__.invoke('update_vault_auth_setting', { securityLevel: clean });
-      } catch (e) {
-        console.warn('Native update_vault_auth_setting fallback:', e);
-      }
+      await window.__TAURI_INTERNALS__.invoke('update_vault_auth_setting', { securityLevel: clean });
     }
+    this.saveSettings({ vaultSecurityLevel: clean });
     return clean;
   },
 
-  async getVaultCredentials() {
+  getNeverSavePasswordSites() {
+    const s = this.getSettings();
+    return Array.isArray(s.passwordNeverSaveSites) ? s.passwordNeverSaveSites : [];
+  },
+
+  isNeverSavePasswordOrigin(urlOrOrigin) {
+    const origin = this._normalizeOrigin(urlOrOrigin);
+    if (!origin) return false;
+    return this.getNeverSavePasswordSites().includes(origin.toLowerCase());
+  },
+
+  addNeverSavePasswordOrigin(urlOrOrigin) {
+    const origin = this._normalizeOrigin(urlOrOrigin);
+    if (!origin) return;
+    const list = this.getNeverSavePasswordSites();
+    const lower = origin.toLowerCase();
+    if (!list.includes(lower)) {
+      this.saveSettings({ passwordNeverSaveSites: [...list, lower].slice(0, 100) });
+    }
+  },
+
+  removeNeverSavePasswordOrigin(urlOrOrigin) {
+    const origin = this._normalizeOrigin(urlOrOrigin) || String(urlOrOrigin || '').trim().toLowerCase();
+    if (!origin) return;
+    const list = this.getNeverSavePasswordSites().filter(o => o !== origin.toLowerCase());
+    this.saveSettings({ passwordNeverSaveSites: list });
+  },
+
+  purgeLegacyPlaintextVaultCache() {
+    if (typeof window === 'undefined' || !window.__TAURI_INTERNALS__?.invoke) return;
+    try {
+      const toRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k === 'crown_vault_cache' || k.endsWith('_crown_vault_cache'))) {
+          toRemove.push(k);
+        }
+      }
+      toRemove.forEach(k => localStorage.removeItem(k));
+    } catch {}
+  },
+
+  // Returns metadata summaries ONLY ({ id, origin, username, created_at }) — never plaintext secrets in Tauri mode
+  async listVaultCredentials() {
+    if (this.isIncognitoWindow) return [];
     if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__?.invoke) {
       try {
-        const res = await window.__TAURI_INTERNALS__.invoke('vault_get_entries', {
+        const res = await window.__TAURI_INTERNALS__.invoke('vault_list_entries', {
           profileId: this.getActiveProfileId()
         });
         return Array.isArray(res) ? res : [];
       } catch (e) {
-        console.error('Native vault_get_entries failed (refusing plaintext fallback):', e);
+        console.error('Native vault_list_entries failed (refusing plaintext fallback):', e);
         return [];
       }
     }
     try {
       const saved = localStorage.getItem(this._profileKey('crown_vault_cache'));
-      return saved ? JSON.parse(saved) : [];
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed)
+        ? parsed.map(c => ({ id: c.id, origin: c.origin, username: c.username, created_at: c.created_at }))
+        : [];
     } catch {
       return [];
     }
   },
 
+  async getVaultCredentials() {
+    return this.listVaultCredentials();
+  },
+
+  // Triggers OS authentication (Windows Hello / PIN / Touch ID / Polkit) in Rust before returning a single secret
+  async revealVaultCredential(id, purpose = 'reveal') {
+    if (this.isIncognitoWindow) throw new Error('Password vault is disabled in Incognito');
+    if (!id) throw new Error('Missing credential id');
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__?.invoke) {
+      return await window.__TAURI_INTERNALS__.invoke('vault_reveal_entry', {
+        id,
+        purpose,
+        profileId: this.getActiveProfileId()
+      });
+    }
+    const saved = localStorage.getItem(this._profileKey('crown_vault_cache'));
+    const parsed = saved ? JSON.parse(saved) : [];
+    const hit = Array.isArray(parsed) ? parsed.find(c => c.id === id) : null;
+    if (!hit) throw new Error('Credential not found');
+    return String(hit.secret || '');
+  },
+
   async saveVaultCredential(credential) {
+    if (this.isIncognitoWindow) throw new Error('Password vault is disabled in Incognito');
     if (!credential || !credential.origin) return;
     const entry = {
       id: credential.id || `cred-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       origin: String(credential.origin).trim().toLowerCase(),
       username: String(credential.username || '').trim(),
-      secret: String(credential.secret || '').trim(),
+      secret: String(credential.secret || ''),
       created_at: credential.created_at || Math.floor(Date.now() / 1000)
     };
 
@@ -1594,16 +1662,45 @@ ${itemsHtml}
       try {
         localStorage.removeItem(this._profileKey('crown_vault_cache'));
       } catch {}
-      return entry;
+      return { id: entry.id, origin: entry.origin, username: entry.username, created_at: entry.created_at };
     }
 
-    const current = await this.getVaultCredentials();
-    const updated = current.filter(c => c.id !== entry.id);
+    const saved = localStorage.getItem(this._profileKey('crown_vault_cache'));
+    const current = saved ? JSON.parse(saved) : [];
+    const updated = (Array.isArray(current) ? current : []).filter(c => c.id !== entry.id);
     updated.push(entry);
     try {
       localStorage.setItem(this._profileKey('crown_vault_cache'), JSON.stringify(updated));
     } catch {}
     return entry;
+  },
+
+  async updateVaultCredential(id, origin, username, secret = null) {
+    if (!id || !origin) throw new Error('Origin is required');
+    if (typeof window !== 'undefined' && window.__TAURI_INTERNALS__?.invoke) {
+      await window.__TAURI_INTERNALS__.invoke('vault_update_entry', {
+        id,
+        origin: String(origin).trim(),
+        username: String(username || '').trim(),
+        secret: secret && String(secret).length > 0 ? String(secret) : null,
+        profileId: this.getActiveProfileId()
+      });
+      return;
+    }
+    const saved = localStorage.getItem(this._profileKey('crown_vault_cache'));
+    const current = saved ? JSON.parse(saved) : [];
+    const updated = (Array.isArray(current) ? current : []).map(c => {
+      if (c.id !== id) return c;
+      return {
+        ...c,
+        origin: String(origin).trim().toLowerCase(),
+        username: String(username || '').trim(),
+        secret: (secret && String(secret).length > 0) ? String(secret) : c.secret
+      };
+    });
+    try {
+      localStorage.setItem(this._profileKey('crown_vault_cache'), JSON.stringify(updated));
+    } catch {}
   },
 
   async deleteVaultCredential(id) {
@@ -1615,11 +1712,48 @@ ${itemsHtml}
       });
       return;
     }
-    const current = await this.getVaultCredentials();
-    const updated = current.filter(c => c.id !== id);
+    const saved = localStorage.getItem(this._profileKey('crown_vault_cache'));
+    const current = saved ? JSON.parse(saved) : [];
+    const updated = (Array.isArray(current) ? current : []).filter(c => c.id !== id);
     try {
       localStorage.setItem(this._profileKey('crown_vault_cache'), JSON.stringify(updated));
     } catch {}
+  },
+
+  async commitPendingVaultSave(pendingId, usernameOverride = '') {
+    if (!pendingId || !window.__TAURI_INTERNALS__?.invoke) return;
+    await window.__TAURI_INTERNALS__.invoke('vault_commit_pending_save', {
+      pendingId,
+      usernameOverride: usernameOverride ? String(usernameOverride).trim() : null,
+      profileId: this.getActiveProfileId()
+    });
+  },
+
+  async dismissPendingVaultSave(pendingId) {
+    if (!pendingId || !window.__TAURI_INTERNALS__?.invoke) return;
+    await window.__TAURI_INTERNALS__.invoke('vault_dismiss_pending_save', { pendingId }).catch(() => {});
+  },
+
+  async getMatchingVaultCredentials(tabId) {
+    if (!tabId || this.isIncognitoWindow || !window.__TAURI_INTERNALS__?.invoke) return [];
+    try {
+      const res = await window.__TAURI_INTERNALS__.invoke('vault_get_matching_for_tab', {
+        tabId,
+        profileId: this.getActiveProfileId()
+      });
+      return Array.isArray(res) ? res : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async autofillVaultCredential(tabId, id) {
+    if (!tabId || !id || !window.__TAURI_INTERNALS__?.invoke) return;
+    await window.__TAURI_INTERNALS__.invoke('vault_autofill_entry', {
+      tabId,
+      id,
+      profileId: this.getActiveProfileId()
+    });
   },
 
   extractDroppedSafeUrl(dataTransfer) {

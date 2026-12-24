@@ -1,54 +1,70 @@
 // Crown Browser Marketing Site — Progressive Enhancement Script
 
-const RELEASE_BASE = 'https://github.com/PI-Prasaad-Krishna/Crown/releases/latest/download';
+const GITHUB_REPO = 'PI-Prasaad-Krishna/Crown';
+const RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const RELEASE_BASE = `https://github.com/${GITHUB_REPO}/releases/latest/download`;
+const FALLBACK_VERSION = '1.1.0';
 
-const INSTALLERS = {
-  windows: {
-    heroLabel: 'Download for Windows',
-    heroUrl: `${RELEASE_BASE}/Crown_1.0.0_x64_en-US.msi`,
-    title: 'Crown for Windows (64-bit)',
-    desc: 'Requires Windows 10 or Windows 11 with Microsoft Edge WebView2 Runtime. Includes MSI installer and NSIS executable setup.',
-    primaryLabel: 'Download Windows Installer (.msi)',
-    primaryUrl: `${RELEASE_BASE}/Crown_1.0.0_x64_en-US.msi`,
-    secondaryLabel: 'Download Setup (.exe)',
-    secondaryUrl: `${RELEASE_BASE}/Crown_1.0.0_x64-setup.exe`,
-    preview: `Target asset: ${RELEASE_BASE}/Crown_1.0.0_x64_en-US.msi`
-  },
-  macos: {
-    heroLabel: 'Download for macOS',
-    heroUrl: `${RELEASE_BASE}/Crown_1.0.0_aarch64.dmg`,
-    title: 'Crown for macOS (Apple Silicon & Intel)',
-    desc: 'Native WKWebView shell with encrypted AES-256-GCM vault and owner-only 0o600 keyfile isolation. Choose Apple Silicon (.dmg) or Intel x64 (.dmg).',
-    primaryLabel: 'Download Apple Silicon (.dmg)',
-    primaryUrl: `${RELEASE_BASE}/Crown_1.0.0_aarch64.dmg`,
-    secondaryLabel: 'Download Intel (.dmg)',
-    secondaryUrl: `${RELEASE_BASE}/Crown_1.0.0_x64.dmg`,
-    preview: `Target asset: ${RELEASE_BASE}/Crown_1.0.0_aarch64.dmg`
-  },
-  linux: {
-    heroLabel: 'Download for Linux',
-    heroUrl: `${RELEASE_BASE}/Crown_1.0.0_amd64.AppImage`,
-    title: 'Crown for Linux (x86_64)',
-    desc: 'Powered by WebKitGTK with strict SSRF and vault sandboxing. Distributed as portable AppImage and Debian package.',
-    primaryLabel: 'Download AppImage',
-    primaryUrl: `${RELEASE_BASE}/Crown_1.0.0_amd64.AppImage`,
-    secondaryLabel: 'Download Debian (.deb)',
-    secondaryUrl: `${RELEASE_BASE}/Crown_1.0.0_amd64.deb`,
-    preview: `Target asset: ${RELEASE_BASE}/Crown_1.0.0_amd64.AppImage`
-  },
-  android: {
-    heroLabel: 'View Installers',
-    heroUrl: '#downloads',
-    title: 'Crown for Android (Coming Soon)',
-    desc: 'Built with Crown Shield stripping and clean one-row toolbar. Packaged APKs ship after device testing.',
-    primaryLabel: 'APK Coming Soon',
-    primaryUrl: '#downloads',
-    disabled: true,
-    secondaryLabel: 'View GitHub Source',
-    secondaryUrl: 'https://github.com/PI-Prasaad-Krishna/Crown',
-    preview: 'Status: Coming soon after device verification (buildable via npm run build:android)'
-  }
-};
+function buildInstallers(version, assetMap = {}) {
+  const v = version || FALLBACK_VERSION;
+  const pick = (key, defaultName) => assetMap[key] || `${RELEASE_BASE}/${defaultName}`;
+  const winMsi = pick('winMsi', `Crown_${v}_x64_en-US.msi`);
+  const winExe = pick('winExe', `Crown_${v}_x64-setup.exe`);
+  const macArm = pick('macArm', `Crown_${v}_aarch64.dmg`);
+  const macX64 = pick('macX64', `Crown_${v}_x64.dmg`);
+  const linApp = pick('linApp', `Crown_${v}_amd64.AppImage`);
+  const linDeb = pick('linDeb', `Crown_${v}_amd64.deb`);
+
+  return {
+    windows: {
+      heroLabel: 'Download for Windows',
+      heroUrl: winMsi,
+      title: 'Crown for Windows (64-bit)',
+      desc: 'Requires Windows 10 or Windows 11 with Microsoft Edge WebView2 Runtime. Includes MSI installer and NSIS executable setup.',
+      primaryLabel: 'Download Windows Installer (.msi)',
+      primaryUrl: winMsi,
+      secondaryLabel: 'Download Setup (.exe)',
+      secondaryUrl: winExe,
+      preview: `Target asset: ${winMsi}`
+    },
+    macos: {
+      heroLabel: 'Download for macOS',
+      heroUrl: macArm,
+      title: 'Crown for macOS (Apple Silicon & Intel)',
+      desc: 'Native WKWebView shell with encrypted AES-256-GCM vault and Touch ID / Keychain isolation. Choose Apple Silicon (.dmg) or Intel x64 (.dmg).',
+      primaryLabel: 'Download Apple Silicon (.dmg)',
+      primaryUrl: macArm,
+      secondaryLabel: 'Download Intel (.dmg)',
+      secondaryUrl: macX64,
+      preview: `Target asset: ${macArm}`
+    },
+    linux: {
+      heroLabel: 'Download for Linux',
+      heroUrl: linApp,
+      title: 'Crown for Linux (x86_64)',
+      desc: 'Powered by WebKitGTK with strict SSRF and vault sandboxing. Distributed as portable AppImage and Debian package.',
+      primaryLabel: 'Download AppImage',
+      primaryUrl: linApp,
+      secondaryLabel: 'Download Debian (.deb)',
+      secondaryUrl: linDeb,
+      preview: `Target asset: ${linApp}`
+    },
+    android: {
+      heroLabel: 'View Installers',
+      heroUrl: '#downloads',
+      title: 'Crown for Android (Coming Soon)',
+      desc: 'Built with Crown Shield stripping and clean one-row toolbar. Packaged APKs ship after device testing.',
+      primaryLabel: 'APK Coming Soon',
+      primaryUrl: '#downloads',
+      disabled: true,
+      secondaryLabel: 'View GitHub Source',
+      secondaryUrl: `https://github.com/${GITHUB_REPO}`,
+      preview: 'Status: Coming soon after device verification (buildable via npm run build:android)'
+    }
+  };
+}
+
+let INSTALLERS = buildInstallers(FALLBACK_VERSION);
 
 const SHIELD_PROBES = {
   ad: {
@@ -286,13 +302,18 @@ function setupDownloads() {
   };
 
   const activateOsTab = bindTabGroup('#downloads [role="tab"]', (tab) => {
-    applyPlatform(tab.dataset.os || 'windows', true);
+    currentOsKey = tab.dataset.os || 'windows';
+    applyPlatform(currentOsKey, true);
   });
 
   const detected = detectPlatform();
-  const cfg = INSTALLERS[detected] || INSTALLERS.windows;
-  if (heroBtn) heroBtn.href = cfg.heroUrl;
-  if (heroLabel) heroLabel.textContent = cfg.heroLabel;
+  let currentOsKey = detected;
+  const syncHero = () => {
+    const cfg = INSTALLERS[detected] || INSTALLERS.windows;
+    if (heroBtn) heroBtn.href = cfg.heroUrl;
+    if (heroLabel) heroLabel.textContent = cfg.heroLabel;
+  };
+  syncHero();
 
   const initialTab = document.getElementById(`os-tab-${detected}`);
   if (initialTab && activateOsTab) {
@@ -300,6 +321,68 @@ function setupDownloads() {
   } else {
     applyPlatform(detected, false);
   }
+
+  // Dynamically hydrate version badges & exact download links from the live GitHub Release
+  hydrateLatestReleaseFromGitHub((version, assetMap) => {
+    INSTALLERS = buildInstallers(version, assetMap);
+    document.querySelectorAll('[data-release-version]').forEach((el) => {
+      el.textContent = version;
+    });
+    const ldScript = document.querySelector('script[type="application/ld+json"]');
+    if (ldScript && ldScript.textContent) {
+      try {
+        const ld = JSON.parse(ldScript.textContent);
+        ld.softwareVersion = version;
+        ldScript.textContent = JSON.stringify(ld, null, 2);
+      } catch {}
+    }
+    syncHero();
+    applyPlatform(currentOsKey, false);
+  });
+}
+
+function hydrateLatestReleaseFromGitHub(onReady) {
+  if (typeof fetch !== 'function') return;
+  const isSafeGithubAssetUrl = (raw) => {
+    if (typeof raw !== 'string' || raw.includes('..') || raw.includes('\\')) return false;
+    try {
+      const u = new URL(raw);
+      return (
+        u.origin === 'https://github.com' &&
+        u.pathname.startsWith('/PI-Prasaad-Krishna/Crown/releases/download/') &&
+        !u.search &&
+        !u.hash
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  fetch(RELEASE_API_URL, { headers: { Accept: 'application/vnd.github+json' } })
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      if (!data || typeof data.tag_name !== 'string') return;
+      const version = data.tag_name.trim().replace(/^v/i, '');
+      if (!/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/.test(version)) return;
+
+      const assetMap = {};
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      for (const a of assets) {
+        const name = String(a?.name || '');
+        const url = String(a?.browser_download_url || '');
+        if (!isSafeGithubAssetUrl(url)) continue;
+        if (/\.msi$/i.test(name) && !assetMap.winMsi) assetMap.winMsi = url;
+        else if (/-setup\.exe$/i.test(name) && !assetMap.winExe) assetMap.winExe = url;
+        else if (/aarch64\.dmg$/i.test(name) && !assetMap.macArm) assetMap.macArm = url;
+        else if (/x64\.dmg$/i.test(name) && !assetMap.macX64) assetMap.macX64 = url;
+        else if (/\.AppImage$/i.test(name) && !assetMap.linApp) assetMap.linApp = url;
+        else if (/\.deb$/i.test(name) && !assetMap.linDeb) assetMap.linDeb = url;
+      }
+      onReady(version, assetMap);
+    })
+    .catch(() => {
+      // Silently keep fallback version if offline or GitHub API rate-limited
+    });
 }
 
 function setupFaqAccordion() {

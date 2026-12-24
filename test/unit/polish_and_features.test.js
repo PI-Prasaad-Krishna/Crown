@@ -176,6 +176,31 @@ suite('Security & Polish: Cloudflare-Grade Hardening & Clean UI Copy', () => {
     assertTrue(appJs.includes('SEC-05: Enforce raster-only MIME & 4 MB size cap'), 'SEC-05: Wallpaper upload validation comment/block must exist in app.js');
     assertTrue(appJs.includes('file.size > 4 * 1024 * 1024'), 'SEC-05: Must cap custom wallpaper upload size at 4 MB');
   });
+
+  test('v1.1.0 Split View, OAuth Popups, Password Manager & Cloudflare Audit Remediations are Enforced', () => {
+    const appJs = fs.readFileSync(path.join(repoRoot, 'src/js/app.js'), 'utf8');
+    const internalViewsJs = fs.readFileSync(path.join(repoRoot, 'src/js/internal-views.js'), 'utf8');
+    const siteJs = fs.readFileSync(path.join(repoRoot, 'docs/js/site.js'), 'utf8');
+
+    // Split View percentage-to-ratio fix & native sync
+    assertTrue(appJs.includes('const ratio = pct / 100;'), 'Split View native bounds must convert percentage to 0..1 ratio');
+    assertTrue(appJs.includes("'split-view-floating-bar'"), 'Floating Split View bar must be included in native overlay cutouts');
+    assertTrue(appJs.includes("'password-prompt-popover'"), 'Password popover must be included in native overlay cutouts');
+
+    // Popup toast "Always allow" + OAuth window.opener continuity
+    assertTrue(appJs.includes("alwaysBtn.textContent = 'Always allow'"), 'Popup blocked toast must offer Always allow');
+    assertTrue(appJs.includes('sync_popup_permissions'), 'Frontend must sync popup permissions to Rust');
+
+    // Quote-escaping _escape() + no sandbox stripping on PDF + srcdoc strips allow-same-origin
+    assertTrue(appJs.includes(".replace(/\"/g, '&quot;')"), 'app.js _escape must escape double quotes');
+    assertTrue(internalViewsJs.includes(".replace(/\"/g, '&quot;')"), 'internal-views.js _escape must escape double quotes');
+    assertFalse(appJs.includes("iframe.removeAttribute('sandbox')"), 'Must never strip sandbox attribute from iframes');
+    assertTrue(appJs.includes("tok !== 'allow-same-origin'"), 'Untrusted srcdoc frames must strip allow-same-origin');
+
+    // Dynamic GitHub release hydration with path-traversal protection
+    assertTrue(siteJs.includes('hydrateLatestReleaseFromGitHub'), 'Marketing site must dynamically hydrate version from GitHub Releases');
+    assertTrue(siteJs.includes("raw.includes('..')"), 'Marketing site asset validator must reject .. path traversal');
+  });
 });
 
 suite('Feature: Interactive Split-Screen UX & In-Pane Secondary Picker', () => {

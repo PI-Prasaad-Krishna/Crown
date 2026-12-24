@@ -33,8 +33,8 @@ class CrownApp {
     // Auto-Updater State
     this.updateState = {
       status: 'idle',
-      currentVersion: '1.0.0',
-      latestVersion: '1.0.0',
+      currentVersion: '1.1.0',
+      latestVersion: '1.1.0',
       body: '',
       date: '',
       downloadedBytes: 0,
@@ -43,6 +43,8 @@ class CrownApp {
       error: '',
       lastCheckedAt: 0
     };
+    this._pendingPasswordPrompt = null; // { tabId, pendingId, origin, username, isUpdate }
+    this._matchingVaultEntries = new Map(); // tabId -> VaultCredentialSummary[]
   }
 
   async init() {
@@ -100,7 +102,23 @@ class CrownApp {
         pop.style.display = 'none';
         this._syncNativeWebviews();
       }
+      const pwPop = document.getElementById('password-prompt-popover');
+      const pwBtn = document.getElementById('omnibox-password-btn');
+      if (pwPop && pwPop.style.display !== 'none' && !pwPop.contains(e.target) && (!pwBtn || !pwBtn.contains(e.target))) {
+        this.closePasswordPopover();
+      }
     });
+    document.getElementById('omnibox-password-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.togglePasswordPopover();
+    });
+    document.getElementById('password-popover-close-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closePasswordPopover();
+    });
+    this._syncNativeAppVersion();
+    this.syncPopupPermissionsToNative();
+    Storage.purgeLegacyPlaintextVaultCache();
     this._initBatteryAndEnergySaver();
     this._initSplitViewResizer();
     this._initDevToolsEvents();
@@ -324,7 +342,7 @@ class CrownApp {
     const candidates = Array.from(document.querySelectorAll(
       '.context-menu.open, .omnibox-suggestions.open, .downloads-drawer.open, .app-menu-dropdown.open, .shield-popover.open, .shield-panel.open, .profile-popover.open, .extensions-popover.open, .bookmarks-overflow-menu.open, #crown-app-menu:not(.hidden), .crown-toast-action'
     ));
-    for (const id of ['site-info-popover', 'qr-code-popover', 'split-secondary-picker', 'zoom-popover']) {
+    for (const id of ['site-info-popover', 'qr-code-popover', 'split-secondary-picker', 'split-view-floating-bar', 'zoom-popover', 'password-prompt-popover']) {
       const el = document.getElementById(id);
       if (el && el.style.display !== 'none' && el.style.display !== '') {
         candidates.push(el);
@@ -397,12 +415,14 @@ class CrownApp {
     const baseY = Math.max(0, Math.round(r.top));
 
     if (pane === 'left' && this.splitViewActive) {
-      const ratio = this.splitRatio || 0.5;
+      const pct = Math.max(20, Math.min(80, Number(this.splitRatio) || 50));
+      const ratio = pct / 100;
       const w = Math.max(100, Math.round(baseW * ratio) - 3);
       return { x: baseX, y: baseY, width: w, height: baseH };
     }
     if (pane === 'right' && this.splitViewActive) {
-      const ratio = this.splitRatio || 0.5;
+      const pct = Math.max(20, Math.min(80, Number(this.splitRatio) || 50));
+      const ratio = pct / 100;
       const leftW = Math.max(100, Math.round(baseW * ratio));
       const x = baseX + leftW + 3;
       const w = Math.max(100, baseW - leftW - 3);
@@ -493,6 +513,17 @@ class CrownApp {
       return;
     }
 
+    if (evt.type === 'password-save-prompt') {
+      this._handlePasswordSavePrompt(evt);
+      return;
+    }
+
+    if (evt.type === 'login-form-present') {
+      const t = this.tabEngine.tabs.find(x => x.id === evt.tabId);
+      if (t) this._refreshPasswordBadgeForTab(t);
+      return;
+    }
+
     if (evt.type === 'update-progress') {
       this.updateState.status = evt.stage || 'downloading';
       if (typeof evt.downloadedBytes === 'number') this.updateState.downloadedBytes = evt.downloadedBytes;
@@ -513,12 +544,40 @@ class CrownApp {
       if (appMenu && !appMenu.classList.contains('hidden')) {
         appMenu.classList.add('hidden');
       }
-      for (const id of ['site-info-popover', 'qr-code-popover', 'split-secondary-picker', 'zoom-popover']) {
+      for (const id of ['site-info-popover', 'qr-code-popover', 'zoom-popover', 'password-prompt-popover']) {
         const el = document.getElementById(id);
         if (el && el.style.display !== 'none' && el.style.display !== '') {
           el.style.display = 'none';
         }
       }
+      if (this.splitViewActive) {
+        if (tab.id === this.splitPrimaryTabId && (this.splitFocusedPane !== 'left' || this.tabEngine.activeTabId !== tab.id)) {
+          this.splitFocusedPane = 'left';
+          this.tabEngine.activeTabId = tab.id;
+          const focusLabel = document.getElementById('split-focus-label');
+          if (focusLabel) focusLabel.textContent = 'Left Pane';
+          const omnibox = document.getElementById('omnibox-input');
+          if (omnibox && document.activeElement !== omnibox) omnibox.value = tab.url === 'crown://newtab' ? '' : tab.url;
+          this.updateShieldButton();
+          this.updateBookmarkStarUI();
+          this.updateSecurityIndicatorUI(tab);
+          this._refreshPasswordBadgeForTab(tab);
+          this.tabEngine.render();
+        } else if (tab.id === this.splitSecondaryTabId && (this.splitFocusedPane !== 'right' || this.tabEngine.activeTabId !== tab.id)) {
+          this.splitFocusedPane = 'right';
+          this.tabEngine.activeTabId = tab.id;
+          const focusLabel = document.getElementById('split-focus-label');
+          if (focusLabel) focusLabel.textContent = 'Right Pane';
+          const omnibox = document.getElementById('omnibox-input');
+          if (omnibox && document.activeElement !== omnibox) omnibox.value = tab.url === 'crown://newtab' ? '' : tab.url;
+          this.updateShieldButton();
+          this.updateBookmarkStarUI();
+          this.updateSecurityIndicatorUI(tab);
+          this._refreshPasswordBadgeForTab(tab);
+          this.tabEngine.render();
+        }
+      }
+      this._syncNativeWebviews();
       return;
     }
 
@@ -597,6 +656,7 @@ class CrownApp {
             this.updateReaderModeButtonUI(tab);
             this.updateNavButtonsUI();
           }
+          this._refreshPasswordBadgeForTab(tab);
           this.tabEngine.render();
         }
       }
@@ -614,15 +674,18 @@ class CrownApp {
     }
   }
 
-  // Popup / pop-under blocked by the native guard: count it and offer a one-click "Allow once"
+  // Popup / pop-under blocked by the native guard: count it and offer "Allow once" + "Always allow"
   _onPopupBlocked(evt) {
     const tab = this.tabEngine.tabs.find(t => t.id === evt.tabId);
     if (!tab) return;
     const url = typeof evt.url === 'string' ? evt.url : '';
+    const sourceOrigin = typeof evt.sourceOrigin === 'string' && evt.sourceOrigin
+      ? evt.sourceOrigin
+      : Storage._normalizeOrigin(tab.url || '');
     let host = 'popup';
     try { host = new URL(url).hostname || 'popup'; } catch {}
 
-    const topDomain = shield._cleanHostname(tab.url || '');
+    const topDomain = shield._cleanHostname(sourceOrigin || tab.url || '');
     if (topDomain) {
       shield._recordBlock(topDomain, 'ad', `popup: ${host}`, tab.isIncognito);
       if (tab.id === this.tabEngine.activeTabId) {
@@ -631,49 +694,361 @@ class CrownApp {
       }
     }
 
-    if (tab.id !== this.tabEngine.activeTabId) return;
+    if (tab.id !== this.tabEngine.activeTabId && !(this.splitViewActive && (tab.id === this.splitPrimaryTabId || tab.id === this.splitSecondaryTabId))) {
+      return;
+    }
     const now = Date.now();
-    if (this._lastPopupToastAt && now - this._lastPopupToastAt < 3000) return;
+    if (this._lastPopupToastAt && now - this._lastPopupToastAt < 2500) return;
     this._lastPopupToastAt = now;
-    this._showPopupBlockedToast(tab, url, host, evt.reason);
+    this._showPopupBlockedToast(tab, url, host, evt.reason, sourceOrigin, topDomain);
   }
 
-  _showPopupBlockedToast(tab, url, host, reason) {
+  _isOAuthLikeUrl(rawUrl) {
+    if (!rawUrl || rawUrl === 'about:blank') return true;
+    try {
+      const u = new URL(rawUrl);
+      const h = (u.hostname || '').toLowerCase();
+      const p = (u.pathname || '').toLowerCase();
+      return (
+        h === 'accounts.google.com' ||
+        h === 'accounts.youtube.com' ||
+        h === 'oauth.googleusercontent.com' ||
+        h === 'login.microsoftonline.com' ||
+        h === 'login.live.com' ||
+        h === 'appleid.apple.com' ||
+        (h === 'github.com' && p.startsWith('/login')) ||
+        h.endsWith('.auth0.com') ||
+        (h === 'discord.com' && p.startsWith('/oauth2')) ||
+        ((h.endsWith('.firebaseapp.com') || h.endsWith('.web.app')) && p.startsWith('/__/auth/handler'))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  syncPopupPermissionsToNative() {
+    if (this.isIncognitoWindow || !window.__TAURI_INTERNALS__?.invoke) return;
+    const s = Storage.getSettings();
+    const defaultAllow = s.defaultPermissions?.popups === 'allow';
+    const allPerms = Storage.getAllSitePermissions();
+    const allowedOrigins = [];
+    const blockedOrigins = [];
+    for (const [origin, perms] of Object.entries(allPerms || {})) {
+      if (!perms) continue;
+      if (perms.popups === 'allow') allowedOrigins.push(origin);
+      else if (perms.popups === 'block') blockedOrigins.push(origin);
+    }
+    window.__TAURI_INTERNALS__.invoke('sync_popup_permissions', {
+      defaultAllow,
+      allowedOrigins,
+      blockedOrigins,
+      profileId: Storage.getActiveProfileId()
+    }).catch(() => {});
+  }
+
+  _showPopupBlockedToast(tab, url, host, reason, sourceOrigin = '', topDomain = '') {
     const container = document.getElementById('crown-toast-container');
     if (!container) return;
     const canOverride = reason !== 'shield';
     const toast = document.createElement('div');
     toast.className = 'crown-toast crown-toast-action';
-    toast.innerHTML = `<span class="crown-toast-dot"></span><span>Popup blocked</span>`;
+    const destHint = host && host !== 'popup' ? ` (${this._escape(host)})` : '';
+    const siteLabel = topDomain ? ` on ${this._escape(topDomain)}` : '';
+    toast.innerHTML = `<span class="crown-toast-dot"></span><span>Popup blocked${destHint}${siteLabel}</span>`;
 
+    let closed = false;
     const dismiss = () => {
+      if (closed) return;
+      closed = true;
       toast.remove();
       this._syncNativeWebviews();
     };
 
     if (canOverride) {
-      const btn = document.createElement('button');
-      btn.className = 'crown-toast-btn';
-      btn.type = 'button';
-      btn.textContent = 'Allow once';
-      btn.addEventListener('click', () => {
-        window.__TAURI_INTERNALS__?.invoke('allow_popup_once', {
-          tabId: tab.id,
-          profileId: Storage.getActiveProfileId()
-        }).catch(() => {});
-        if (url && Storage.isSafeUrl(url, false) && !shield.evaluateUrl(url, tab.url, tab.isIncognito).blocked) {
+      const onceBtn = document.createElement('button');
+      onceBtn.className = 'crown-toast-btn';
+      onceBtn.type = 'button';
+      onceBtn.textContent = 'Allow once';
+      onceBtn.addEventListener('click', () => {
+        // Never open script-initiated or OAuth popups in a detached tab (doing so destroys window.opener).
+        const needsOpener = reason === 'script' || this._isOAuthLikeUrl(url);
+        if (!needsOpener && url && Storage.isSafeUrl(url, false) && !shield.evaluateUrl(url, tab.url, tab.isIncognito).blocked) {
           this.tabEngine.createTab(url, tab.isIncognito, tab.groupId);
         } else {
-          this.showToast('Allowed — click the button again');
+          window.__TAURI_INTERNALS__?.invoke('allow_popup_once', {
+            tabId: tab.id,
+            profileId: Storage.getActiveProfileId()
+          }).catch(() => {});
+          this.showToast('Allowed once — click the button again');
         }
         dismiss();
       });
-      toast.appendChild(btn);
+      toast.appendChild(onceBtn);
+
+      if (sourceOrigin && !tab.isIncognito) {
+        const alwaysBtn = document.createElement('button');
+        alwaysBtn.className = 'crown-toast-btn crown-toast-btn-secondary';
+        alwaysBtn.type = 'button';
+        alwaysBtn.textContent = 'Always allow';
+        alwaysBtn.addEventListener('click', () => {
+          Storage.setSitePermission(sourceOrigin, 'popups', 'allow');
+          this.syncPopupPermissionsToNative();
+          window.__TAURI_INTERNALS__?.invoke('allow_popup_once', {
+            tabId: tab.id,
+            profileId: Storage.getActiveProfileId()
+          }).catch(() => {});
+          this.showToast(`Always allowing popups on ${topDomain || sourceOrigin} — click the button again`);
+          dismiss();
+        });
+        toast.appendChild(alwaysBtn);
+      }
     }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'crown-toast-close';
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Dismiss');
+    closeBtn.textContent = '✕';
+    closeBtn.addEventListener('click', dismiss);
+    toast.appendChild(closeBtn);
 
     container.appendChild(toast);
     this._syncNativeWebviews();
-    setTimeout(dismiss, 6000);
+    setTimeout(dismiss, 9000);
+  }
+
+  async _syncNativeAppVersion() {
+    if (!window.__TAURI_INTERNALS__?.invoke) return;
+    try {
+      const ver = await window.__TAURI_INTERNALS__.invoke('get_app_version');
+      if (typeof ver === 'string' && ver.trim()) {
+        this.updateState.currentVersion = ver.trim();
+        if (this.updateState.status === 'idle' || this.updateState.status === 'up-to-date') {
+          this.updateState.latestVersion = ver.trim();
+        }
+        this._notifyUpdateUi();
+      }
+    } catch {}
+  }
+
+  // =========================================================================
+  // Chrome-Style Password Manager (Omnibox Key Badge, Save Prompt & Autofill)
+  // =========================================================================
+  async _refreshPasswordBadgeForTab(tab) {
+    const btn = document.getElementById('omnibox-password-btn');
+    if (!btn || !tab) return;
+    const isActive = tab.id === this.tabEngine.activeTabId;
+    if (this.isIncognitoWindow || tab.isIncognito || !tab.url || !tab.url.startsWith('https://')) {
+      this._matchingVaultEntries.delete(tab.id);
+      if (isActive) {
+        const hasPending = this._pendingPasswordPrompt && this._pendingPasswordPrompt.tabId === tab.id;
+        btn.style.display = hasPending ? 'flex' : 'none';
+        btn.classList.toggle('has-pending-save', Boolean(hasPending));
+      }
+      return;
+    }
+    const matches = await Storage.getMatchingVaultCredentials(tab.id);
+    this._matchingVaultEntries.set(tab.id, matches);
+    if (tab.id === this.tabEngine.activeTabId) {
+      const hasPending = this._pendingPasswordPrompt && this._pendingPasswordPrompt.tabId === tab.id;
+      const show = hasPending || matches.length > 0;
+      btn.style.display = show ? 'flex' : 'none';
+      btn.classList.toggle('has-pending-save', Boolean(hasPending));
+      btn.title = hasPending
+        ? 'Save password to Crown Vault'
+        : (matches.length > 0 ? `${matches.length} saved password${matches.length === 1 ? '' : 's'} for this site` : 'Crown Password Manager');
+    }
+  }
+
+  _handlePasswordSavePrompt(evt) {
+    if (this.isIncognitoWindow) return;
+    const tab = this.tabEngine.tabs.find(t => t.id === evt.tabId);
+    const isVisibleTab = Boolean(
+      tab &&
+      !tab.isIncognito &&
+      (tab.id === this.tabEngine.activeTabId ||
+        (this.splitViewActive && (tab.id === this.splitPrimaryTabId || tab.id === this.splitSecondaryTabId)))
+    );
+    if (!isVisibleTab) {
+      if (evt.pendingId) Storage.dismissPendingVaultSave(evt.pendingId);
+      return;
+    }
+    const s = Storage.getSettings();
+    if (s.offerSavePasswords === false) {
+      if (evt.pendingId) Storage.dismissPendingVaultSave(evt.pendingId);
+      return;
+    }
+    const origin = String(evt.origin || '');
+    if (!origin || Storage.isNeverSavePasswordOrigin(origin)) {
+      if (evt.pendingId) Storage.dismissPendingVaultSave(evt.pendingId);
+      return;
+    }
+    if (this._pendingPasswordPrompt?.pendingId && this._pendingPasswordPrompt.pendingId !== evt.pendingId) {
+      Storage.dismissPendingVaultSave(this._pendingPasswordPrompt.pendingId);
+    }
+    this._pendingPasswordPrompt = {
+      tabId: evt.tabId,
+      profileId: Storage.getActiveProfileId(),
+      pendingId: String(evt.pendingId || ''),
+      origin,
+      username: String(evt.username || ''),
+      isUpdate: Boolean(evt.isUpdate)
+    };
+    const btn = document.getElementById('omnibox-password-btn');
+    if (btn) {
+      btn.style.display = 'flex';
+      btn.classList.add('has-pending-save');
+    }
+    this._renderPasswordSavePopover(this._pendingPasswordPrompt);
+  }
+
+  _clearPendingPasswordPrompt({ dismissNative = false } = {}) {
+    if (dismissNative && this._pendingPasswordPrompt?.pendingId) {
+      Storage.dismissPendingVaultSave(this._pendingPasswordPrompt.pendingId);
+    }
+    this._pendingPasswordPrompt = null;
+    this.closePasswordPopover();
+  }
+
+  togglePasswordPopover() {
+    const pop = document.getElementById('password-prompt-popover');
+    if (!pop) return;
+    if (pop.style.display === 'flex') {
+      this.closePasswordPopover();
+      return;
+    }
+    const activeTab = this.tabEngine.getActiveTab();
+    if (!activeTab) return;
+    if (this._pendingPasswordPrompt && this._pendingPasswordPrompt.tabId === activeTab.id) {
+      this._renderPasswordSavePopover(this._pendingPasswordPrompt);
+      return;
+    }
+    const matches = this._matchingVaultEntries.get(activeTab.id) || [];
+    this._renderPasswordAutofillPopover(activeTab, matches);
+  }
+
+  closePasswordPopover() {
+    const pop = document.getElementById('password-prompt-popover');
+    if (pop) pop.style.display = 'none';
+    this._syncNativeWebviews();
+  }
+
+  _renderPasswordSavePopover(prompt) {
+    const pop = document.getElementById('password-prompt-popover');
+    const titleEl = document.getElementById('password-popover-title');
+    const bodyEl = document.getElementById('password-popover-body');
+    if (!pop || !bodyEl) return;
+
+    let host = prompt.origin;
+    try { host = new URL(prompt.origin).hostname; } catch {}
+    if (titleEl) {
+      titleEl.textContent = prompt.isUpdate ? `Update password for ${host}?` : `Save password for ${host}?`;
+    }
+
+    bodyEl.innerHTML = `
+      <div class="pw-popover-hint">Encrypted locally with AES-256-GCM &amp; OS hardware key.</div>
+      <label class="pw-popover-label">Username
+        <input type="text" id="pw-save-username-input" class="setting-input" value="${this._escape(prompt.username)}" placeholder="Username or email" autocomplete="off" />
+      </label>
+      <div class="pw-popover-masked-row">
+        <span>Password</span>
+        <span class="pw-popover-dots">••••••••••••</span>
+      </div>
+      <div class="pw-popover-actions">
+        <button type="button" class="modal-btn secondary" id="pw-save-never-btn">Never</button>
+        <button type="button" class="modal-btn secondary" id="pw-save-dismiss-btn">Not now</button>
+        <button type="button" class="modal-btn primary" id="pw-save-confirm-btn">${prompt.isUpdate ? 'Update' : 'Save'}</button>
+      </div>
+    `;
+
+    bodyEl.querySelector('#pw-save-confirm-btn')?.addEventListener('click', async () => {
+      const userVal = bodyEl.querySelector('#pw-save-username-input')?.value || prompt.username;
+      try {
+        await Storage.commitPendingVaultSave(prompt.pendingId, userVal);
+        this._pendingPasswordPrompt = null;
+        this.closePasswordPopover();
+        this.showToast(`Password encrypted and saved for ${host}`);
+        const tab = this.tabEngine.tabs.find(t => t.id === prompt.tabId);
+        if (tab) this._refreshPasswordBadgeForTab(tab);
+      } catch (err) {
+        this.showToast(String(err || 'Unable to save password'), 'error');
+      }
+    });
+
+    bodyEl.querySelector('#pw-save-never-btn')?.addEventListener('click', () => {
+      Storage.addNeverSavePasswordOrigin(prompt.origin);
+      Storage.dismissPendingVaultSave(prompt.pendingId);
+      this._pendingPasswordPrompt = null;
+      this.closePasswordPopover();
+      const tab = this.tabEngine.tabs.find(t => t.id === prompt.tabId);
+      if (tab) this._refreshPasswordBadgeForTab(tab);
+      this.showToast(`Won't offer to save passwords for ${host}`);
+    });
+
+    bodyEl.querySelector('#pw-save-dismiss-btn')?.addEventListener('click', () => {
+      Storage.dismissPendingVaultSave(prompt.pendingId);
+      this._pendingPasswordPrompt = null;
+      this.closePasswordPopover();
+      const tab = this.tabEngine.tabs.find(t => t.id === prompt.tabId);
+      if (tab) this._refreshPasswordBadgeForTab(tab);
+    });
+
+    pop.style.display = 'flex';
+    this._syncNativeWebviews();
+  }
+
+  _renderPasswordAutofillPopover(tab, matches) {
+    const pop = document.getElementById('password-prompt-popover');
+    const titleEl = document.getElementById('password-popover-title');
+    const bodyEl = document.getElementById('password-popover-body');
+    if (!pop || !bodyEl) return;
+
+    let host = tab.url || '';
+    try { host = new URL(tab.url).hostname; } catch {}
+    if (titleEl) titleEl.textContent = `Saved logins for ${host}`;
+
+    if (!matches.length) {
+      bodyEl.innerHTML = `
+        <div class="pw-popover-hint">No saved passwords for this site.</div>
+        <div class="pw-popover-actions">
+          <button type="button" class="modal-btn secondary" id="pw-open-manager-btn">Manage passwords</button>
+        </div>
+      `;
+    } else {
+      bodyEl.innerHTML = `
+        <div class="pw-popover-list">
+          ${matches.map(m => `
+            <button type="button" class="pw-autofill-row" data-cred-id="${this._escape(m.id)}">
+              <span class="pw-autofill-user">${this._escape(m.username || '(No username)')}</span>
+              <span class="pw-autofill-action">Fill</span>
+            </button>
+          `).join('')}
+        </div>
+        <div class="pw-popover-actions" style="margin-top:8px;">
+          <button type="button" class="modal-btn secondary" id="pw-open-manager-btn">Manage passwords</button>
+        </div>
+      `;
+      bodyEl.querySelectorAll('.pw-autofill-row').forEach(rowBtn => {
+        rowBtn.addEventListener('click', async () => {
+          const credId = rowBtn.dataset.credId;
+          try {
+            await Storage.autofillVaultCredential(tab.id, credId);
+            this.closePasswordPopover();
+            this.showToast('Credentials filled from Crown Vault');
+          } catch (err) {
+            this.showToast(String(err || 'Autofill cancelled'), 'error');
+          }
+        });
+      });
+    }
+
+    bodyEl.querySelector('#pw-open-manager-btn')?.addEventListener('click', () => {
+      this.closePasswordPopover();
+      this.navigateTo('crown://settings#passwords');
+    });
+
+    pop.style.display = 'flex';
+    this._syncNativeWebviews();
   }
 
   // Auto-Updater Controller (checks GitHub Releases on demand or politely at startup)
@@ -831,6 +1206,10 @@ class CrownApp {
   }
 
   removeFrame(tabId, profileId = null) {
+    if (this._pendingPasswordPrompt && this._pendingPasswordPrompt.tabId === tabId) {
+      this._clearPendingPasswordPrompt({ dismissNative: true });
+    }
+    this._matchingVaultEntries?.delete?.(tabId);
     if (this._lastNativeWebviewSyncState) {
       this._lastNativeWebviewSyncState.delete(tabId);
     }
@@ -881,10 +1260,17 @@ class CrownApp {
     const isNormalWebpage = (tab.url !== 'crown://newtab' && !InternalViews.isInternalUrl(tab.url));
 
     if (this.splitViewActive) {
-      if (this.splitSecondaryTabId && tab.id === this.splitSecondaryTabId) {
+      if (this.splitPrimaryTabId && tab.id === this.splitPrimaryTabId) {
+        this.splitFocusedPane = 'left';
+      } else if (this.splitSecondaryTabId && tab.id === this.splitSecondaryTabId) {
         this.splitFocusedPane = 'right';
+      } else if (this.splitFocusedPane === 'right' && this.splitPrimaryTabId && this.splitPrimaryTabId !== tab.id) {
+        this.splitSecondaryTabId = tab.id;
       } else {
         this.splitPrimaryTabId = tab.id;
+        if (this.splitSecondaryTabId === tab.id) {
+          this.splitSecondaryTabId = null;
+        }
         this.splitFocusedPane = 'left';
       }
       this._applySplitViewLayout();
@@ -950,6 +1336,10 @@ class CrownApp {
     this.updateSecurityIndicatorUI(tab);
     this.updateReaderModeButtonUI(tab);
     this.updateNavButtonsUI();
+    if (this._pendingPasswordPrompt && this._pendingPasswordPrompt.tabId !== tab.id) {
+      this.closePasswordPopover();
+    }
+    this._refreshPasswordBadgeForTab(tab);
     this._syncNativeWebviews();
     if (this.devToolsOpen) {
       this.refreshDevTools();
@@ -1575,10 +1965,10 @@ class CrownApp {
       }
     }
 
-    // Web Preview PDF fallback
+    // Web Preview PDF fallback (keep sandbox active — never strip sandbox based on URL extension)
     if (/\.pdf(\?.*|#.*)?$/i.test(finalUrl)) {
       iframe.removeAttribute('srcdoc');
-      iframe.removeAttribute('sandbox');
+      iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-downloads');
       iframe.onload = () => this._finishLoadingBar();
       iframe.src = finalUrl;
       tab.url = finalUrl;
@@ -1613,6 +2003,11 @@ class CrownApp {
           tabId: tab.id
         });
         if (res && res.html) {
+          // Never combine allow-scripts + allow-same-origin on untrusted srcdoc frames (opaque origin isolation)
+          const curSandbox = (iframe.getAttribute('sandbox') || 'allow-scripts allow-forms')
+            .split(/\s+/)
+            .filter(tok => tok && tok !== 'allow-same-origin');
+          iframe.setAttribute('sandbox', curSandbox.join(' ') || 'allow-scripts allow-forms');
           iframe.srcdoc = res.html;
           if (res.final_url && Storage.isSafeUrl(res.final_url, false)) {
             tab.url = res.final_url;
@@ -2945,9 +3340,12 @@ class CrownApp {
 
       // Populate current site permissions
       const perms = Storage.getSitePermissions(url);
-      ['camera', 'microphone', 'location', 'notifications'].forEach(key => {
+      const defPerms = Storage.getSettings().defaultPermissions || {};
+      ['camera', 'microphone', 'location', 'notifications', 'popups'].forEach(key => {
         const select = document.getElementById(`perm-select-${key}`);
-        if (select) select.value = perms[key] || 'ask';
+        if (select) {
+          select.value = perms[key] || defPerms[key] || (key === 'popups' ? 'block' : 'ask');
+        }
       });
 
       // Cookies count
@@ -3277,7 +3675,18 @@ class CrownApp {
       } else if ((data.type === 'crown:page-url-change' || data.type === 'crown:page-title') && (typeof data.url === 'string' || typeof data.title === 'string')) {
         let urlChanged = false;
         if (data.url && typeof data.url === 'string' && Storage.isSafeUrl(data.url, false)) {
-          if (senderTab.url !== data.url) {
+          // Prevent address-bar spoofing: only accept URL updates whose origin matches the frame's real origin or current tab origin
+          let originVerified = false;
+          try {
+            const candidateOrigin = new URL(data.url).origin;
+            const currentTabOrigin = senderTab.url && senderTab.url.startsWith('http') ? new URL(senderTab.url).origin : '';
+            if (e.origin && e.origin !== 'null' && e.origin === candidateOrigin) {
+              originVerified = true;
+            } else if (e.origin === 'null' && currentTabOrigin && currentTabOrigin === candidateOrigin) {
+              originVerified = true;
+            }
+          } catch {}
+          if (originVerified && senderTab.url !== data.url) {
             senderTab.url = data.url;
             urlChanged = true;
             // Maintain per-tab history stack for back/forward
@@ -3582,6 +3991,7 @@ class CrownApp {
       const tab = this.tabEngine.getActiveTab();
       if (tab?.url) {
         Storage.resetSitePermissions(tab.url);
+        this.syncPopupPermissionsToNative();
         this.openSiteInfoPopover();
         const iframe = this.frames.get(tab.id);
         if (iframe) this._applyPermissionsToFrame(iframe, tab.url);
@@ -3624,6 +4034,9 @@ class CrownApp {
         const tab = this.tabEngine.getActiveTab();
         if (tab?.url && !tab.url.startsWith('crown://')) {
           Storage.setSitePermission(tab.url, permKey, val);
+          if (permKey === 'popups') {
+            this.syncPopupPermissionsToNative();
+          }
           const iframe = this.frames.get(tab.id);
           if (iframe) this._applyPermissionsToFrame(iframe, tab.url);
           this.showToast(`Updated ${permKey} to ${val}`);
@@ -4211,7 +4624,10 @@ class CrownApp {
     if (!profileId) return;
     const currentId = Storage.getActiveProfileId();
     if (profileId !== currentId) {
+      this._clearPendingPasswordPrompt({ dismissNative: true });
+      this._matchingVaultEntries?.clear?.();
       Storage.setActiveProfileId(profileId);
+      this.syncPopupPermissionsToNative();
       this.applyAccentColor();
       this.renderBookmarksBar();
       this.renderShortcuts(true);
@@ -4704,6 +5120,9 @@ class CrownApp {
     if (focusLabel) {
       focusLabel.textContent = (this.splitFocusedPane === 'right' ? 'Right Pane' : 'Left Pane');
     }
+
+    // Ensure native child WebViews resize immediately to left/right split bounds and apply floating cutouts
+    this._syncNativeWebviews();
   }
 
   _renderSplitSecondaryPicker(primaryTabId) {
@@ -4841,26 +5260,40 @@ class CrownApp {
   _initSplitViewResizer() {
     const divider = document.getElementById('split-view-divider');
     const contentArea = document.getElementById('crown-content-area');
+    const dragShield = document.getElementById('split-drag-shield');
     if (!divider || !contentArea) return;
 
+    let dragRaf = null;
     divider.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       try { divider.setPointerCapture(e.pointerId); } catch {}
       divider.classList.add('dragging');
+      if (dragShield) dragShield.style.display = 'block';
 
       const onMove = (moveEvent) => {
         const rect = contentArea.getBoundingClientRect();
         if (!rect.width) return;
         const pct = ((moveEvent.clientX - rect.left) / rect.width) * 100;
         this.splitRatio = Math.max(22, Math.min(78, pct));
-        this._applySplitViewLayout();
+        if (!dragRaf) {
+          dragRaf = requestAnimationFrame(() => {
+            dragRaf = null;
+            this._applySplitViewLayout();
+          });
+        }
       };
 
       const onUp = (upEvent) => {
         try { divider.releasePointerCapture(upEvent.pointerId); } catch {}
         divider.classList.remove('dragging');
+        if (dragShield) dragShield.style.display = 'none';
+        if (dragRaf) {
+          cancelAnimationFrame(dragRaf);
+          dragRaf = null;
+        }
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
+        this._applySplitViewLayout();
       };
 
       window.addEventListener('pointermove', onMove);
@@ -5232,6 +5665,9 @@ class CrownApp {
           case 'downloads':
             document.getElementById('downloads-drawer')?.classList.add('open');
             this.downloadManager?.renderDrawer?.();
+            break;
+          case 'passwords':
+            this.navigateTo('crown://settings#passwords');
             break;
           case 'extensions':
             this.navigateTo('crown://extensions');
@@ -6001,9 +6437,12 @@ class CrownApp {
   }
 
   _escape(str) {
-    const div = document.createElement('div');
-    div.textContent = str || '';
-    return div.innerHTML;
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 }
 

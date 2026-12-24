@@ -2313,6 +2313,28 @@ input:checked + .slider:before { transform: translateX(18px); }
 .crown-toast-btn:hover {
   background: rgba(230, 202, 133, 0.26);
 }
+.crown-toast-btn-secondary {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e4e4e7;
+}
+.crown-toast-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.crown-toast-close {
+  margin-left: 4px;
+  padding: 2px 6px;
+  border: none;
+  background: transparent;
+  color: #9ca3af;
+  font-size: 12px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.crown-toast-close:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
+}
 .crown-toast-dot {
   width: 7px;
   height: 7px;
@@ -3483,6 +3505,127 @@ input:checked + .slider:before { transform: translateX(18px); }
 .split-view-divider:hover,
 .split-view-divider.dragging {
   background: var(--cr-accent-gold);
+}
+.split-drag-shield {
+  position: absolute;
+  inset: 0;
+  z-index: 44;
+  cursor: col-resize;
+  background: transparent;
+}
+#omnibox-password-btn.has-pending-save {
+  color: var(--cr-accent-gold);
+}
+.password-prompt-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 88px;
+  width: 320px;
+  background: #17181d;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  z-index: 950;
+  flex-direction: column;
+  padding: 14px;
+  gap: 10px;
+}
+.password-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.password-popover-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #f4f4f5;
+}
+.password-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pw-popover-hint {
+  font-size: 11.5px;
+  color: #9ca3af;
+  line-height: 1.4;
+}
+.pw-popover-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #d4d4d8;
+}
+.pw-popover-masked-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  color: #d4d4d8;
+}
+.pw-popover-dots {
+  font-family: monospace;
+  letter-spacing: 2px;
+  color: var(--cr-accent-gold);
+}
+.pw-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.pw-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.pw-autofill-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f4f4f5;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.pw-autofill-row:hover {
+  border-color: rgba(230, 202, 133, 0.45);
+  background: rgba(230, 202, 133, 0.12);
+}
+.pw-autofill-user {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pw-autofill-action {
+  color: var(--cr-accent-gold);
+  font-weight: 600;
+  font-size: 11.5px;
+  margin-left: 8px;
+}
+.vault-inline-edit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: #131418;
+  border: 1px solid rgba(230, 202, 133, 0.25);
+  border-radius: 8px;
 }
 .split-divider-grip {
   width: 2px;

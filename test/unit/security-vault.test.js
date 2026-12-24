@@ -127,9 +127,10 @@ suite('Feature: Hardware-Backed Hybrid Local Vault', () => {
     assertFalse(Storage.isSafeImageUrl('data:image/svg+xml;base64,PHN2Zz4='));
     assertFalse(Storage.isSafeImageUrl('javascript:alert(1)'));
     assertFalse(Storage.isSafeImageUrl('https://user:pass@example.com/a.png'));
+    assertFalse(Storage.isSafeImageUrl('https://example.com/a"onerror="1.png'), 'Quotes in image URL must be rejected');
   });
 
-  test('Passes active profileId to native vault and clear_profile_browsing_data IPC commands', async () => {
+  test('Passes active profileId to native zero-exposure vault_list_entries, reveal, and clear IPC commands', async () => {
     localStorage.clear();
     Storage.setActiveProfileId('profile-work');
     const calls = [];
@@ -137,12 +138,14 @@ suite('Feature: Hardware-Backed Hybrid Local Vault', () => {
     window.__TAURI_INTERNALS__ = {
       invoke: async (cmd, payload) => {
         calls.push({ cmd, payload });
+        if (cmd === 'vault_reveal_entry') return 'decrypted-secret';
         return [];
       }
     };
     try {
       await Storage.getVaultCredentials();
       await Storage.saveVaultCredential({ origin: 'https://work.com', username: 'w', secret: 'pw' });
+      const revealed = await Storage.revealVaultCredential('cred-1', 'reveal');
       await Storage.clearProfileBrowsingData({
         timeRange: 'hour',
         history: true,
@@ -151,12 +154,15 @@ suite('Feature: Hardware-Backed Hybrid Local Vault', () => {
         downloads: false
       });
 
-      const vaultRead = calls.find(c => c.cmd === 'vault_get_entries');
+      const vaultRead = calls.find(c => c.cmd === 'vault_list_entries');
       const vaultSave = calls.find(c => c.cmd === 'vault_save_entry');
+      const vaultReveal = calls.find(c => c.cmd === 'vault_reveal_entry');
       const clearNative = calls.find(c => c.cmd === 'clear_profile_browsing_data');
 
       assertEqual(vaultRead?.payload?.profileId, 'profile-work');
       assertEqual(vaultSave?.payload?.profileId, 'profile-work');
+      assertEqual(vaultReveal?.payload?.profileId, 'profile-work');
+      assertEqual(revealed, 'decrypted-secret');
       assertEqual(clearNative?.payload?.profileId, 'profile-work');
       assertEqual(clearNative?.payload?.timeRange, 'hour');
       assertTrue(clearNative?.payload?.cookies, 'clear_profile_browsing_data must propagate cookies flag');
@@ -168,6 +174,25 @@ suite('Feature: Hardware-Backed Hybrid Local Vault', () => {
       } else {
         window.__TAURI_INTERNALS__ = prevTauri;
       }
+    }
+  });
+
+  test('Tracks declined Never-Save password origins and purges legacy plaintext localStorage cache in Tauri mode', () => {
+    localStorage.clear();
+    Storage.addNeverSavePasswordOrigin('https://github.com/login');
+    assertTrue(Storage.isNeverSavePasswordOrigin('https://github.com/settings'));
+    Storage.removeNeverSavePasswordOrigin('https://github.com');
+    assertFalse(Storage.isNeverSavePasswordOrigin('https://github.com/login'));
+
+    localStorage.setItem('crown_vault_cache', JSON.stringify([{ origin: 'https://a.com', secret: 'leak' }]));
+    const prevTauri = window.__TAURI_INTERNALS__;
+    window.__TAURI_INTERNALS__ = { invoke: async () => [] };
+    try {
+      Storage.purgeLegacyPlaintextVaultCache();
+      assertEqual(localStorage.getItem('crown_vault_cache'), null, 'Legacy plaintext vault cache must be purged in Tauri mode');
+    } finally {
+      if (prevTauri === undefined) delete window.__TAURI_INTERNALS__;
+      else window.__TAURI_INTERNALS__ = prevTauri;
     }
   });
 });

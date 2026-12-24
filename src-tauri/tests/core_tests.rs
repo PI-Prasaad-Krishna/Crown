@@ -385,4 +385,115 @@ fn native_child_webview_bridges_top_frame_spa_url_and_allows_html5_drop() {
     assert!(lib_src.contains("history.pushState"));
     assert!(lib_src.contains("history.replaceState"));
     assert!(lib_src.contains(".disable_drag_drop_handler()"));
+    // Verify split top_secret vs frame_secret and bound nativePost
+    assert!(lib_src.contains("let top_secret = generate_bridge_secret();"));
+    assert!(lib_src.contains("let frame_secret = generate_bridge_secret();"));
+    assert!(lib_src.contains("const NATIVE_POST ="));
+}
+
+#[test]
+fn vault_v3_aad_binds_security_level_and_profile_and_returns_metadata_summaries() {
+    let tmp = std::env::temp_dir().join(format!(
+        "crown-vault-v3-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let vault = crown_lib::crypto_vault::SystemVault::new(&tmp);
+
+    vault
+        .save_entry_for_profile(
+            Some("default"),
+            crown_lib::crypto_vault::VaultCredential {
+                id: String::new(),
+                origin: "https://github.com/login".to_string(),
+                username: "alice@example.com".to_string(),
+                secret: "SuperSecret#123".to_string(),
+                created_at: 0,
+            },
+        )
+        .expect("save should succeed");
+
+    let summaries = vault
+        .list_entries_for_profile(Some("default"))
+        .expect("list summaries");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].origin, "https://github.com");
+    assert_eq!(summaries[0].username, "alice@example.com");
+
+    // Exact HTTPS origin match only (rejects HTTP and subdomain spoofing)
+    let hit = vault
+        .find_matching_summaries_for_origin(Some("default"), "https://github.com/sessions")
+        .unwrap();
+    assert_eq!(hit.len(), 1);
+    let miss_http = vault
+        .find_matching_summaries_for_origin(Some("default"), "http://github.com/login")
+        .unwrap();
+    assert!(miss_http.is_empty());
+    let miss_sub = vault
+        .find_matching_summaries_for_origin(Some("default"), "https://evil.github.com/login")
+        .unwrap();
+    assert!(miss_sub.is_empty());
+
+    // Tampering with security_level in vault.enc must fail AES-256-GCM AAD verification
+    let vault_path = tmp.join("Crown").join("vault.enc");
+    let raw = std::fs::read_to_string(&vault_path).unwrap();
+    let tampered = raw.replace("HARDWARE_ONLY", "HARDWARE_WITH_BIOMETRIC");
+    std::fs::write(&vault_path, tampered).unwrap();
+    assert!(
+        vault.list_entries_for_profile(Some("default")).is_err(),
+        "Tampered security_level must fail GCM tag verification"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pending_credential_store_enforces_window_and_profile_scope() {
+    let store = crown_lib::crypto_vault::PendingCredentialStore::default();
+    let pid = store
+        .store(
+            "https://example.com".to_string(),
+            "bob".to_string(),
+            "pw123".to_string(),
+            "main".to_string(),
+            "profile-a".to_string(),
+        )
+        .unwrap();
+
+    // Wrong profile or wrong window cannot peek or take
+    assert!(store.peek_origin_and_user(&pid, "main", "profile-b").is_none());
+    assert!(store.take_scoped(&pid, "incognito-1", "profile-a").is_none());
+
+    // Correct window + profile succeeds once and consumes entry
+    let taken = store.take_scoped(&pid, "main", "profile-a");
+    assert!(taken.is_some());
+    assert!(store.take_scoped(&pid, "main", "profile-a").is_none());
+}
+
+#[test]
+fn oauth_popup_and_shell_label_guards_reject_spoofing() {
+    let google = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+    let firebase = url::Url::parse("https://my-app.firebaseapp.com/__/auth/handler").unwrap();
+    let attacker_oauth = url::Url::parse("https://evil.example/oauth/authorize").unwrap();
+    let attacker_fb = url::Url::parse("https://evil.example/__/auth/handler").unwrap();
+
+    assert!(crown_lib::is_oauth_popup_url(&google));
+    assert!(crown_lib::is_oauth_popup_url(&firebase));
+    assert!(
+        !crown_lib::is_oauth_popup_url(&attacker_oauth),
+        "Arbitrary domains with /oauth/authorize must not bypass popup guard"
+    );
+    assert!(
+        !crown_lib::is_oauth_popup_url(&attacker_fb),
+        "Arbitrary domains with /__/auth/handler must not bypass popup guard"
+    );
+
+    // Shell label guard must reject child webview whose tab_id ends with -shell
+    assert!(crown_lib::is_shell_webview_label("shell"));
+    assert!(crown_lib::is_shell_webview_label("crown-win-2-shell"));
+    assert!(crown_lib::is_shell_webview_label("incognito-1-shell"));
+    assert!(!crown_lib::is_shell_webview_label("main-p-default-tab-foo-shell"));
 }

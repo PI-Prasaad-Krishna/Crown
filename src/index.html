@@ -107,6 +107,13 @@
           </svg>
         </button>
 
+        <!-- Password Manager Key Badge (shown when saved logins exist or save prompt is pending) -->
+        <button class="omnibox-action-btn" id="omnibox-password-btn" style="display:none;" title="Crown Password Manager" aria-label="Manage passwords for this site">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>
+          </svg>
+        </button>
+
         <!-- Quick Bookmark Star Button -->
         <button class="omnibox-action-btn" id="omnibox-bookmark-btn" title="Bookmark this tab (Ctrl+D)" aria-label="Bookmark this tab">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -194,6 +201,17 @@
                   <option value="block">Block</option>
                 </select>
               </div>
+
+              <div class="site-perm-row">
+                <div class="site-perm-label">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="M15 9h6"/></svg>
+                  <span>Pop-ups</span>
+                </div>
+                <select class="site-perm-select" id="perm-select-popups" data-perm="popups">
+                  <option value="block">Block (default)</option>
+                  <option value="allow">Always allow</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -223,6 +241,18 @@
             <button class="site-info-footer-btn" id="site-info-reset-btn">Reset permissions</button>
             <button class="site-info-footer-btn site-info-settings-link" id="site-info-settings-link">Site settings</button>
           </div>
+        </div>
+
+        <!-- Password Manager Save / Autofill Popover -->
+        <div class="password-prompt-popover" id="password-prompt-popover" style="display:none;" role="dialog" aria-label="Crown Password Manager">
+          <div class="password-popover-header">
+            <div class="password-popover-title-wrap">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--cr-accent-gold)" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+              <span id="password-popover-title">Crown Password Manager</span>
+            </div>
+            <button class="site-info-close-btn" id="password-popover-close-btn" aria-label="Close">✕</button>
+          </div>
+          <div id="password-popover-body" class="password-popover-body"></div>
         </div>
 
         <!-- Page Zoom Popover -->
@@ -442,6 +472,9 @@
 
         <!-- Internal Views Mount Container (History, Bookmarks, Settings & Extensions) -->
         <div id="internal-views-mount" style="display:none;"></div>
+
+        <!-- Split View Drag Shield (prevents native child WebView from swallowing pointer events while resizing) -->
+        <div id="split-drag-shield" class="split-drag-shield" style="display:none;"></div>
 
         <!-- Floating Split View Control Pill -->
         <div id="split-view-floating-bar" class="split-view-floating-bar" style="display:none;" aria-label="Split View Controls">
@@ -1063,6 +1096,13 @@
           <span>Downloads</span>
         </span>
         <span class="app-menu-shortcut">Ctrl+J</span>
+      </button>
+      <button class="app-menu-item" data-menu-action="passwords" role="menuitem">
+        <span class="app-menu-left">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+          <span>Passwords</span>
+        </span>
+        <span class="app-menu-shortcut">›</span>
       </button>
       <button class="app-menu-item" data-menu-action="extensions" role="menuitem">
         <span class="app-menu-left">
