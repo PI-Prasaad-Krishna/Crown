@@ -1,6 +1,6 @@
 # Crown Browser — Complete Project Documentation & Technical Specification
 
-> **Version:** 1.0.0  
+> **Version:** 1.2.0  
 > **Target Platforms:** Windows, macOS, Linux, Android (SDK 24+)  
 > **Core Architecture:** Tauri v2 (Rust Native Core) + Vanilla ES6+ Web Shell + Vite 5  
 > **License:** MIT  
@@ -66,10 +66,10 @@ graph TD
     
     RustCore --> CookieJar[Selective Ephemeral Cookie Jar]
     RustCore --> CryptoVault[Hardware-Backed Hybrid Vault AES-256-GCM]
-    RustCore --> NetShield[WebResourceRequested Shield & SSRF Filter]
-    RustCore --> Downloader[Native Chunked Downloader]
+    RustCore --> NetShield[WebView2 / WKContentRuleList / WebKitGTK Shield & Pinned-DNS SSRF Filter]
+    RustCore --> Downloader[Resumable HTTP Range Downloader]
     RustCore --> SuggestClient[Search Suggestion Client]
-    RustCore --> WindowMgr[Frameless WindowBuilder & Cutouts]
+    RustCore --> WindowMgr[Window State, Frameless Cutouts & Windows Jump List]
     
     ChildWV --> Internet((External Web / HTTPS))
     Downloader --> Disk[(Downloads Directory)]
@@ -113,9 +113,15 @@ d:\Crown\
 │   ├── icons/                          # Application icons across platforms (ico, icns, png)
 │   └── src/
 │       ├── main.rs                     # Native binary entry point
-│       ├── lib.rs                      # Native core, IPC commands, SSRF filter, proxy engine, window manager
+│       ├── lib.rs                      # Native core, IPC commands, pinned-DNS SSRF filter, resumable downloader, window manager
+│       ├── content_blocker.rs          # WebKit JSON content rule compiler + macOS/Linux native network filter FFI bridge
+│       ├── content_blocker_macos.m     # macOS WKContentRuleListStore ARC/generation-guarded Objective-C bridge
+│       ├── window_state.rs             # Persistent mixed-DPI multi-monitor window geometry & maximized state manager
+│       ├── windows_shell.rs            # Windows Taskbar Jump List COM registration & SID-restricted single-instance pipe
 │       ├── cookie_jar.rs               # Selective ephemeral cookie jar, RAM store, whitelist persistence
-│       └── crypto_vault.rs             # Hardware-backed AES-256-GCM vault, zeroize memory hygiene
+│       ├── crypto_vault.rs             # Hardware-backed AES-256-GCM v3 AAD vault, zeroize memory hygiene
+│       ├── os_auth.rs                  # Cross-platform OS user auth (Windows Hello/CredUI SID, macOS Touch ID, Linux Polkit)
+│       └── os_auth_macos.m             # macOS LocalAuthentication Objective-C bridge
 └── test/                               # Automated unit testing suite
     ├── runner.js                       # Zero-dependency async test runner, reporter, pass/fail rate calculator
     ├── setup.js                        # Headless browser mock environment (DOM, Window, Storage, Fetch)
@@ -163,7 +169,10 @@ The native layer exposes a comprehensive set of invokable commands registered th
 | `set_tab_webview_zoom` | `tab_id, zoom` | `Result<(), String>` | Applies native zoom scale factor to a child tab webview. |
 | `update_tab_webview_settings` | `tab_id, cosmetic_css, extension_js, spellcheck` | `Result<(), String>` | Live-updates cosmetic CSS, extension scripts, and spellcheck on a child tab webview. |
 | `fetch_page_with_shield` | `url: String, shield_enabled: bool, cosmetic_css: String, accept_language: Option<String>, send_gpc: Option<bool>, extension_js: Option<String>` | `Result<ProxiedPageResponse, String>` | Legacy/fallback HTML proxy used for web-only (`vite` browser) mode when native child webviews are unavailable. |
-| `download_file_native` | `url: String, suggested_name: String` | `Result<DownloadResult, String>` | Downloads a file natively to the OS Downloads directory with chunked streaming and duplicate filename resolution. |
+| `download_file_native` | `url: String, suggested_name: String, download_id: Option<String>` | `Result<DownloadResult, String>` | Starts a resumable native download to the OS Downloads directory via atomic `.crownpart` staging, pinned-DNS SSRF protection, and live `download-progress` events. |
+| `pause_download_native` | `download_id: String` | `Result<(), String>` | Pauses an active transfer immediately via async `Notify` signaling, preserving `.crownpart` and `ETag`/`Last-Modified` validators for resume. |
+| `resume_download_native` | `download_id: String` | `Result<DownloadResult, String>` | Resumes a paused or network-interrupted `.crownpart` transfer from its exact byte offset using `Range: bytes=<offset>-` and `If-Range`, falling back cleanly on `200 OK` if the remote file changed. |
+| `cancel_download_native` | `download_id: String` | `Result<(), String>` | Immediately aborts an active or paused download owned by the calling window and deletes its `.crownpart` staging file. |
 | `open_incognito_window` | *AppHandle* | `Result<(), String>` | Spawns an isolated incognito browser window with memory-only partition. |
 | `open_new_window` | `initial_url: Option<String>, x: Option<f64>, y: Option<f64>` | `Result<(), String>` | Spawns a new Crown window, optionally loading a specified URL and positioned at screen coordinates. |
 | `fetch_chrome_crx` | `extension_id: String` | `Result<Vec<u8>, String>` | Downloads a signed CRX2/CRX3 package from the Chrome Web Store. |
@@ -213,12 +222,12 @@ To prevent Server-Side Request Forgery (SSRF), DNS rebinding attacks, local netw
 
 ---
 
-### 3.4 Native Child WebView2 Engine & WebResourceRequested Shield
-On desktop, Crown renders external websites inside native Tauri v2 child WebView2 instances (`open_or_navigate_tab_webview`) rather than `<iframe>`s, ensuring full compatibility with modern JS apps, cookies, WebAuthn, OAuth login popups (`NewWindowResponse::Allow` for sized/SSO popups), and `X-Frame-Options` / `CSP` headers:
+### 3.4 Native Child WebView Engine & Cross-Platform Content Blocker (`WebView2` / `WKContentRuleList` / `WebKitGTK`)
+On desktop, Crown renders external websites inside native Tauri v2 child WebView instances (`open_or_navigate_tab_webview`) rather than `<iframe>`s, ensuring full compatibility with modern JS apps, cookies, WebAuthn, OAuth login popups (`NewWindowResponse::Allow` for sized/SSO popups), and `X-Frame-Options` / `CSP` headers:
 
-1. **Network-Level Filtering & Privacy Headers**:
-   - On Windows, `ICoreWebView2::AddWebResourceRequestedFilter` + `WebResourceRequestedEventHandler` inspects subresources against `ShieldRuntimeState` (`ad_domains`, `tracker_domains`, YouTube telemetry/ad endpoints, and per-site toggles).
-   - Injects `Sec-GPC: 1` and `DNT: 1` request headers when enabled and emits `shield-block` events asynchronously back to the shell.
+1. **Cross-Platform Network-Layer Filtering & Privacy Headers**:
+   - **Windows (`WebView2`)**: `ICoreWebView2::AddWebResourceRequestedFilter` + `WebResourceRequestedEventHandler` inspects subresources against `ShieldRuntimeState` (`ad_domains`, `tracker_domains`, YouTube telemetry/ad endpoints, and per-site toggles), injects `Sec-GPC: 1` and `DNT: 1`, and emits `shield-block` events asynchronously back to the shell.
+   - **macOS (`WKWebView`) & Linux (`WebKitGTK`)**: `src-tauri/src/content_blocker.rs` compiles `ShieldRuntimeState` into WebKit's official JSON Content Blocker specification (`url-filter` strictly within WebKit's `URLFilterParser` regex subset with zero `|` disjunction or mid-group `$`, `load-type: ["third-party"]`, `unless-domain` per-site exemptions stripped in Incognito, and `PROTECTED_DOMAINS` YouTube CDN / OAuth IdP exclusions). macOS attaches compiled rules via `content_blocker_macos.m` (`WKContentRuleListStore` + per-webview monotonic generation guard + automatic stale rule pruning); Linux attaches via `webkit2gtk::UserContentFilterStore` inside an owner-only `0o700` symlink-verified cache directory with monotonic generation checks and fail-closed `app_data_dir()` handling.
 2. **Initialization Script (`build_child_webview_init_script`)**:
    - Injects `#crown-shield-cosmetic` CSS rules (including YouTube `:has()` ad-grid collapse rules), active user extensions, and spellcheck state.
    - Strips YouTube `adPlacements`/`playerAds`/`adSlots` JSON payloads and auto-skips video ads when Shield is active.
@@ -232,37 +241,39 @@ On desktop, Crown renders external websites inside native Tauri v2 child WebView
 
 ---
 
-### 3.5 Native Downloader Engine
-The native downloader (`download_file_native`) provides secure, resilient background file acquisition:
+### 3.5 Resumable Native Downloader Engine (`HTTP Range` + `If-Range`)
+The native downloader (`download_file_native`, `pause_download_native`, `resume_download_native`, `cancel_download_native`) provides resilient, pauseable/resumable file acquisition across network interruptions:
 
-1. **Safety Constraints**:
-   - Allowed schemes restricted to `http://` and `https://`.
-   - SSRF host checks and unsafe port blacklists enforced.
-   - Maximum file size cap enforced at 250 MB (`MAX_DOWNLOAD_BYTES`).
-2. **Sanitization (`sanitize_filename`)**:
-   - Strips dangerous path traversal characters: `/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`, and control characters `\0`..`\x1f`.
-   - Detects and neutralizes Windows reserved device names: `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9` by prefixing with `crown-`.
-   - Truncates filenames to a safe maximum of 180 characters.
-3. **Collision Avoidance (`resolve_unique_download_path`)**:
-   - Detects existing files in the user's Downloads directory and automatically appends sequential suffixes: `filename (1).ext`, `filename (2).ext`, up to 999.
-4. **Streaming Execution**:
-   - Streams chunks incrementally into disk via `std::fs::File`, removing partial temporary files immediately if the transfer fails or exceeds the size threshold.
+1. **Safety & Anti-SSRF Constraints**:
+   - Allowed schemes restricted to `http://` and `https://` (no embedded credentials, no environment proxy bypass via `.no_proxy()`).
+   - Uses a custom pinning `SsrfSafeDnsResolver` (`reqwest::dns::Resolve`) plus manual async redirect handling (max 8 hops) and per-hop `remote_addr()` verification, eliminating TOCTOU DNS rebinding across initial requests, redirects, and resumes.
+   - Connects with `connect_timeout(15s)` and `read_timeout(30s)` (no total-transfer timeout breaking large downloads) and enforces a strict 250 MB cumulative cap (`MAX_DOWNLOAD_BYTES`) across initial and resumed bytes.
+   - Enforces concurrency caps (`MAX_ACTIVE_DOWNLOADS = 16`), per-window ownership isolation (`owner_window_label`), and RAII `DownloadExitGuard` liveness cleanup so `active` state never wedges on errors.
+2. **Hardened Filename Sanitization (`sanitize_filename`)**:
+   - Strips path traversal characters (`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|`), ASCII controls (`\0..\x1f`, `\x7f`), and Unicode BiDi/format control overrides (`U+202A..U+202E`, `U+2066..U+2069`, `U+200E..U+200F`, `U+061C`, `U+FEFF`) to defeat RLO extension spoofing.
+   - Neutralizes Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`..`COM9`, `LPT0`..`LPT9`, including whitespace-padded stems like `CON .txt`) and trims trailing dots/spaces before and after length truncation (`<= 180` chars, preserving extensions).
+3. **Atomic `.crownpart` Staging, Symlink Protection & Collision Avoidance**:
+   - Reserves `<target>.crownpart` atomically under the `DownloadRegistry` mutex using `create_new(true)` (`O_NOFOLLOW` + `0o600` on Unix) and never falls back to shared `/tmp` (using `~/Downloads` or a private `0o700` folder under `app_data_dir()`).
+   - Detects existing files AND dangling symlinks via `symlink_metadata`, appending ` (1)`, ` (2)`, etc.
+4. **RFC 9110 `Range` / `If-Range` Resume & Completeness Verification**:
+   - On Pause or mid-stream network drop, flushes and keeps `.crownpart` alongside server `ETag`/`Last-Modified` validators, emitting `paused` / `interrupted` `download-progress` events.
+   - On Resume, sends `Range: bytes=<disk_offset>-` + `If-Range` (same-origin), validates `206 Partial Content` + RFC 9110 `Content-Range` (`parse_content_range_header`, case-insensitive `bytes `, exact start match, completeness check on EOF) before appending, or restarts cleanly from byte `0` on `200 OK` if the remote file changed, renaming atomically to the final filename only when verified complete and uncancelled.
 
 ---
 
-### 3.6 Window Lifecycle & Multi-Window Spawning
-Crown supports multi-window environments and tearing off tabs into independent windows:
+### 3.6 Window Lifecycle, Persistent Window Geometry & Windows Taskbar Jump List
+Crown remembers window sizing across sessions, supports multi-window tear-off, and integrates natively with the Windows Taskbar:
 
-1. **Incognito Windows (`open_incognito_window`)**:
-   - Spawns a new `WebviewWindow` with `incognito(true)`.
-   - Uses an isolated in-memory web session partition; cookies and history do not touch disk.
-   - Appends `?incognito=1` to the shell entry URL to style the window with dark stealth accents and incognito indicator badges.
-2. **Detached Windows (`open_new_window`)**:
-   - Spawns a standard Crown window, passing target navigation URLs via query parameters (`index.html?initialUrl=...`).
-   - Accepts initial `x` and `y` desktop screen coordinates to position the new window precisely where the user dropped a dragged tab.
+1. **Persistent Window Geometry & Maximized State (`window_state.rs`)**:
+   - Tracks logical restored `(width, height)`, physical virtual-desktop `(x, y)` (preserving mixed-DPI multi-monitor layouts and negative left/top monitor coordinates), and `maximized` state per window.
+   - Ignores minimized states and preserves last restored dimensions when maximized, guarding against `CloseRequested -> Resized -> Destroyed` teardown races via a `closing_windows` set.
+   - Atomically persists normal (non-Incognito) state to `<app_data_dir>/window_state.json` on window close and before `relaunch_app` auto-updates, clamping safely onto currently attached monitors on startup if a display was disconnected.
+   - **New window** (`Ctrl+N` / Jump List) and **New Incognito window** (`Ctrl+Shift+N` / Jump List) automatically inherit the active/saved main window's size and maximized state (with Incognito never overwriting saved disk state).
+2. **Windows Taskbar Jump List & User-Private Single-Instance IPC (`windows_shell.rs`)**:
+   - Registers native Windows Taskbar Tasks (**New window** with Crown icon + **New Incognito window** with embedded `incognito.ico`) via COM `ICustomDestinationList` bound to `AppUserModelID("com.crown.browser")`.
+   - Uses a per-user Named Mutex + single-instance, overlapped, first-instance Named Pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED`, `PIPE_REJECT_REMOTE_CLIENTS`, fail-closed current-user-SID DACL, 1s read timeout + `CancelIoEx`, `SECURITY_ANONYMOUS` client QoS, 200ms spawn debounce, max 32 windows) to forward Jump List launches to the running Crown process without WebView2 profile lock collisions (or cold-launch directly into Incognito when closed).
 3. **Destruction Cleanup**:
-   - Listens to `WindowEvent::Destroyed` and `WindowEvent::CloseRequested`.
-   - Invokes `cookie_jar.clear_ephemeral()`, immediately freeing in-memory cookie structures.
+   - Listens to `WindowEvent::CloseRequested` and `WindowEvent::Destroyed` to clear ephemeral cookies, persist normal window geometry, abort active downloads owned by that window (and purge Incognito `.crownpart` files), and prune per-window caches (`webview_sync_cache`, `webview_url_cache`, `popup_guards`, `webview_frame_secrets`, and Linux `content_blocker` filter state).
 
 ---
 
@@ -799,10 +810,11 @@ Crown Browser incorporates multi-layered defense-in-depth security mitigations a
 - **Cross-Platform Keyring Sealing & IPC Caller Boundary**: `crypto_vault.rs` uses Windows DPAPI (`CROWN-DPAPI-V1:`), directory-scoped macOS Keychain & Linux Secret Service (`keyring_account_for_dir`), atomic `0o600` temp file creation (`create_new`), and `Drop` zeroization. Privileged backend commands enforce strict `is_shell_webview_label` matching (`shell` / `crown-win-*-shell` / `incognito-*-shell`, rejecting `-p-` child webviews).
 - **Complete HTML Quote Escaping & Sandbox Integrity**: `_escape()` in `app.js` / `internal-views.js` and `escapeHtml()` in `lib.rs` escape `&`, `<`, `>`, `"`, and `'`; untrusted `iframe.srcdoc` frames strip `allow-same-origin` and `.pdf` fallback frames never strip `sandbox`; `crown:page-url-change` `postMessage` enforces `e.origin` verification.
 
-### 13.5 Incognito Isolation, Sandboxed PDFs & Media Validation (`SEC-05`)
-- Custom wallpapers cannot be saved to persistent `localStorage` when running in Incognito mode.
+### 13.5 Incognito Isolation, Sandboxed PDFs, Media Validation & v1.2.0 Hardening (`SEC-05`)
+- Custom wallpapers cannot be saved to persistent `localStorage` when running in Incognito mode; `sync_shield_config` refuses global state mutations from Incognito windows and strips `per_site_shields` when compiling WebKit content rules for Incognito tabs so normal-profile site exemptions never leak into private sessions.
 - Image uploads and favicons enforce strict raster MIME types (`image/png`, `image/jpeg`, `image/webp`, `image/gif`) to prevent vector script execution via SVG (`data:image/svg+xml`).
 - Proxy fallback `.pdf` frames remain sandboxed (`allow-scripts allow-forms allow-same-origin allow-downloads`) rather than stripping `sandbox` completely.
+- **v1.2.0 Cloudflare 6-Phase Audit Remediations**: Pinned-DNS `SsrfSafeDnsResolver` + manual per-hop redirect validation (including Google CRX CDN host/port-443 pinning & `Cr24` magic check in `fetch_chrome_crx`) + `192.0.0.0/24` & `240.0.0.0/4` IP blocks; WebKit `URLFilterParser`-strict regex syntax (`^https?://([^:/]+\.)?<domain>[:/?#]`, zero `|`/`$`); Linux `webkit2gtk::ffi` (`v2_24`) C FFI with per-webview generation guards, async `GBytes` retention & multi-profile active-rule pruning; atomic `create_new`/`O_NOFOLLOW` `.crownpart` reservation (no `/tmp` or `"."` CWD fallbacks); Unicode BiDi RLO & Windows reserved-device filename stripping; `DownloadManager` monotonic `attemptId`, immutable terminal states & window-close download cancellation; updater monotonic stage guard rejecting late events after `'error'`; mixed-DPI physical-coordinate window state persistence (`window_state.rs`) immune to teardown races; fail-closed SID-restricted overlapped first-instance Named Pipe + COM Jump List (`windows_shell.rs`); and Chrome-style Fitts's Law infinite-edge window controls (`38px × 100%` flush `×` & right-edge `⋮` hitbox) with non-overlapping `.crown-app-menu` / `.downloads-drawer` anchoring. Automated regression suite verified at **96 / 96 JS tests** + **31 / 31 Rust `--locked` tests**.
 
 ---
 

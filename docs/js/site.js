@@ -3,7 +3,7 @@
 const GITHUB_REPO = 'PI-Prasaad-Krishna/Crown';
 const RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 const RELEASE_BASE = `https://github.com/${GITHUB_REPO}/releases/latest/download`;
-const FALLBACK_VERSION = '1.1.0';
+const FALLBACK_VERSION = '1.2.0';
 
 function buildInstallers(version, assetMap = {}) {
   const v = version || FALLBACK_VERSION;
@@ -323,6 +323,13 @@ function setupDownloads() {
   }
 
   // Dynamically hydrate version badges & exact download links from the live GitHub Release
+  // (only on pages that render download controls or version badges; skip on privacy.html).
+  if (
+    !document.querySelector('[data-release-version]') &&
+    !document.getElementById('hero-download-btn')
+  ) {
+    return;
+  }
   hydrateLatestReleaseFromGitHub((version, assetMap) => {
     INSTALLERS = buildInstallers(version, assetMap);
     document.querySelectorAll('[data-release-version]').forEach((el) => {

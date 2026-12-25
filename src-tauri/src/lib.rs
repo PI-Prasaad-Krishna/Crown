@@ -1,11 +1,13 @@
 // Crown Browser — Native Rust Core (Ultra-Low RAM Engine, Shield Gateway & Native Downloader)
+pub mod content_blocker;
 pub mod cookie_jar;
 pub mod crypto_vault;
 pub mod os_auth;
+pub mod window_state;
+pub mod windows_shell;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -115,9 +117,13 @@ pub struct ProxiedPageResponse {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DownloadResult {
+    pub download_id: String,
     pub filename: String,
     pub file_path: String,
+    pub received_bytes: usize,
     pub total_bytes: usize,
+    pub status: String, // "completed" | "paused" | "interrupted" | "cancelled"
+    pub resumable: bool,
 }
 
 fn host_matches(host: &str, domain: &str) -> bool {
@@ -157,8 +163,10 @@ fn is_restricted_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || octets[0] == 0
         // Shared address space (RFC 6598: 100.64.0.0/10)
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
-        // Benchmarking (RFC 2544: 198.18.0.0/15) & IETF Protocol Assignments (192.0.0.0/24)
+        // Benchmarking (RFC 2544: 198.18.0.0/15), IETF Protocol Assignments (192.0.0.0/24), Reserved/Class E (240.0.0.0/4)
         || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || octets[0] >= 240
         // Cloud metadata endpoint (169.254.169.254)
         || (octets[0] == 169 && octets[1] == 254)
 }
@@ -390,12 +398,55 @@ fn get_suggest_client() -> &'static reqwest::Client {
     })
 }
 
+/// Pinning DNS resolver for native downloads: resolves DNS once asynchronously via Tokio,
+/// rejects ANY restricted/private/loopback/metadata IP (fail-closed), and hands only verified
+/// SocketAddrs directly to Hyper — eliminating TOCTOU DNS rebinding on initial & redirect hops.
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_restricted_network_host(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Blocked restricted network host",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let mut safe_addrs: Vec<std::net::SocketAddr> = Vec::new();
+            for addr in addrs {
+                if is_restricted_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Blocked DNS resolution to restricted IP",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe_addrs.push(addr);
+            }
+            if safe_addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "No safe IP addresses resolved for host",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(safe_addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn get_download_client() -> &'static reqwest::Client {
     DOWNLOAD_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
-            .redirect(build_ssrf_safe_redirect_policy())
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("Failed to initialize Crown Download HTTP client")
     })
@@ -1477,51 +1528,152 @@ async fn fetch_page_with_shield(
     })
 }
 
-fn sanitize_filename(raw: &str) -> String {
+fn is_forbidden_filename_char(c: char) -> bool {
+    matches!(
+        c,
+        '/' | '\\'
+            | ':'
+            | '*'
+            | '?'
+            | '"'
+            | '<'
+            | '>'
+            | '|'
+            | '\0'..='\x1f'
+            | '\x7f'
+            | '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+pub fn sanitize_filename(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'..='\x1f'))
+        .filter(|c| !is_forbidden_filename_char(*c))
         .collect();
-    let mut trimmed = cleaned.trim().trim_matches('.').to_string();
-    if trimmed.is_empty() || trimmed == ".." {
+    let trim_edges = |s: &str| -> String {
+        s.trim_matches(|c: char| c.is_whitespace() || c == '.')
+            .to_string()
+    };
+    let mut trimmed = trim_edges(&cleaned);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return "crown-download.bin".to_string();
     }
 
-    // Windows reserved device names: CON, PRN, AUX, NUL, COM1..9, LPT1..9
-    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    // Windows reserved DOS device names (including CONIN$, CONOUT$, COM0..9, LPT0..9, with whitespace before dot)
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
     let is_reserved = matches!(
         stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" |
-        "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" |
-        "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" |
+        "COM0" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" |
+        "LPT0" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
     );
     if is_reserved {
         trimmed = format!("crown-{}", trimmed);
     }
 
-    trimmed.chars().take(180).collect()
+    // Truncate to <= 180 chars while preserving short extension and re-trimming trailing dots/spaces
+    if trimmed.chars().count() > 180 {
+        if let Some(dot_idx) = trimmed.rfind('.') {
+            let ext = &trimmed[dot_idx..];
+            let ext_len = ext.chars().count();
+            if ext_len > 1 && ext_len <= 16 {
+                let keep_stem: String = trimmed[..dot_idx]
+                    .chars()
+                    .take(180 - ext_len)
+                    .collect();
+                let clean_stem = keep_stem.trim_end_matches(|c: char| c.is_whitespace() || c == '.');
+                trimmed = if clean_stem.is_empty() {
+                    format!("crown-download{}", ext)
+                } else {
+                    format!("{}{}", clean_stem, ext)
+                };
+            } else {
+                trimmed = trimmed.chars().take(180).collect();
+            }
+        } else {
+            trimmed = trimmed.chars().take(180).collect();
+        }
+    }
+
+    trimmed = trim_edges(&trimmed);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "crown-download.bin".to_string();
+    }
+    trimmed
 }
 
-fn resolve_downloads_dir() -> PathBuf {
+fn resolve_downloads_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Ok(user_profile) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(user_profile).join("Downloads");
-        if p.exists() {
-            return p;
+        let home_dir = PathBuf::from(&user_profile);
+        if home_dir.is_dir() {
+            let p = home_dir.join("Downloads");
+            if p.is_dir() || std::fs::create_dir_all(&p).is_ok() {
+                return Ok(p);
+            }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home).join("Downloads");
-        if p.exists() {
-            return p;
+        let home_dir = PathBuf::from(&home);
+        if home_dir.is_dir() {
+            let p = home_dir.join("Downloads");
+            if p.is_dir() || std::fs::create_dir_all(&p).is_ok() {
+                return Ok(p);
+            }
         }
     }
-    std::env::temp_dir()
+    // Never fall back to world-writable /tmp; use a private owner-only folder under app_data_dir.
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Could not resolve a private Downloads directory".to_string())?;
+    let private_dl = base.join("downloads");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(&private_dl) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err("Refusing unsafe private Downloads directory".to_string());
+            }
+            let _ = std::fs::set_permissions(&private_dl, std::fs::Permissions::from_mode(0o700));
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&private_dl)
+                .map_err(|e| format!("Failed to create private Downloads directory: {}", e))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&private_dl)
+            .map_err(|e| format!("Failed to create private Downloads directory: {}", e))?;
+    }
+    Ok(private_dl)
 }
 
-// Prevent overwriting existing files in Downloads by appending " (1)", " (2)", etc.
+fn path_slot_occupied(path: &Path) -> bool {
+    // symlink_metadata detects dangling symlinks as occupied (unlike Path::exists()).
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+// Prevent overwriting existing files or symlinks in Downloads by appending " (1)", " (2)", etc.
 fn resolve_unique_download_path(dir: &Path, filename: &str) -> (String, PathBuf) {
+    let part_for = |p: &Path| {
+        let mut os = p.as_os_str().to_os_string();
+        os.push(".crownpart");
+        PathBuf::from(os)
+    };
     let initial = dir.join(filename);
-    if !initial.exists() {
+    if !path_slot_occupied(&initial) && !path_slot_occupied(&part_for(&initial)) {
         return (filename.to_string(), initial);
     }
 
@@ -1539,24 +1691,254 @@ fn resolve_unique_download_path(dir: &Path, filename: &str) -> (String, PathBuf)
             format!("{} ({}).{}", stem, i, ext)
         };
         let candidate_path = dir.join(&candidate_name);
-        if !candidate_path.exists() {
+        if !path_slot_occupied(&candidate_path) && !path_slot_occupied(&part_for(&candidate_path)) {
             return (candidate_name, candidate_path);
         }
     }
 
-    let fallback_name = format!("{}-{}", stem, std::time::UNIX_EPOCH.elapsed().map(|d| d.as_secs()).unwrap_or(1));
+    let mut rand_bytes = [0u8; 6];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes);
+    let suffix = hex::encode(rand_bytes);
+    let fallback_name = if ext.is_empty() {
+        format!("{}-{}", stem, suffix)
+    } else {
+        format!("{}-{}.{}", stem, suffix, ext)
+    };
     let fallback_path = dir.join(&fallback_name);
     (fallback_name, fallback_path)
 }
 
-#[tauri::command]
-async fn download_file_native(
-    webview: tauri::Webview,
+/// Strictly parses RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` headers (case-insensitive unit).
+/// Returns `Some((start, end, total_opt))` only if well-formed, `start <= end`, and `end < total`.
+pub fn parse_content_range_header(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header_val.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = trimmed[6..].trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_opt = if total_part.trim() == "*" {
+        None
+    } else {
+        let t: u64 = total_part.trim().parse().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total_opt))
+}
+
+fn generate_random_download_id() -> String {
+    let mut bytes = [0u8; 16];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_ok() {
+        return format!("dl-{}", hex::encode(bytes));
+    }
+    format!(
+        "dl-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+    )
+}
+
+fn sanitize_download_id(raw: Option<&str>) -> String {
+    if let Some(id) = raw {
+        let trimmed = id.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return trimmed.to_string();
+        }
+    }
+    generate_random_download_id()
+}
+
+const MAX_ACTIVE_DOWNLOADS: usize = 16;
+const MAX_DOWNLOAD_REDIRECTS: usize = 8;
+
+struct ActiveDownloadEntry {
+    owner_window_label: String,
     url: String,
-    suggested_name: String,
-) -> Result<DownloadResult, String> {
-    require_shell_webview(&webview)?;
-    let parsed = Url::parse(url.trim()).map_err(|e| format!("Invalid download URL: {}", e))?;
+    final_filename: String,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+    pause_flag: Arc<std::sync::atomic::AtomicBool>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    wake_notify: Arc<tokio::sync::Notify>,
+    active: bool,
+}
+
+#[derive(Default)]
+struct DownloadRegistry(std::sync::Mutex<HashMap<String, ActiveDownloadEntry>>);
+
+impl DownloadRegistry {
+    /// Cancels all active downloads owned by a closing window and removes inactive entries
+    /// owned by that window (deleting `.crownpart` files outside the mutex lock for Incognito
+    /// or non-reusable secondary windows so no transfers or files leak).
+    fn cleanup_for_window(&self, owner_window_label: &str, remove_inactive_parts: bool) {
+        let mut files_to_delete: Vec<PathBuf> = Vec::new();
+        {
+            let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            let mut to_remove: Vec<String> = Vec::new();
+            for (id, entry) in guard.iter() {
+                if entry.owner_window_label == owner_window_label {
+                    if entry.active {
+                        entry.cancel_flag.store(true, Ordering::SeqCst);
+                        entry.wake_notify.notify_waiters();
+                    } else {
+                        to_remove.push(id.clone());
+                    }
+                }
+            }
+            for id in to_remove {
+                if let Some(removed) = guard.remove(&id) {
+                    if remove_inactive_parts || owner_window_label != "main" {
+                        files_to_delete.push(removed.part_path);
+                    }
+                }
+            }
+        }
+        for path in files_to_delete {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn open_part_file_secure(path: &Path, create_new: bool, append: bool) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else if append {
+        opts.append(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc_o_nofollow());
+    }
+    if is_symlink_path(path) {
+        return Err("Refusing to open symbolic link as download target".to_string());
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed to open partial download file: {}", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect partial download file: {}", e))?;
+    if !meta.file_type().is_file() {
+        return Err("Partial download target is not a regular file".to_string());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100 // O_NOFOLLOW on macOS
+    }
+    #[cfg(target_os = "linux")]
+    {
+        0o400000 // O_NOFOLLOW on Linux (x86_64/aarch64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
+}
+
+/// RAII safety guard ensuring every exit path from `run_resumable_download` marks the entry
+/// inactive (or removes it + deletes `.crownpart` if cancelled) — preventing stuck `active=true`.
+struct DownloadExitGuard<'a> {
+    registry: &'a DownloadRegistry,
+    download_id: String,
+    part_path: PathBuf,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    completed_or_handled: bool,
+}
+
+impl<'a> Drop for DownloadExitGuard<'a> {
+    fn drop(&mut self) {
+        if self.completed_or_handled {
+            return;
+        }
+        if self.cancel_flag.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&self.part_path);
+            if let Ok(mut g) = self.registry.0.lock() {
+                g.remove(&self.download_id);
+            }
+        } else if let Ok(mut g) = self.registry.0.lock() {
+            if let Some(entry) = g.get_mut(&self.download_id) {
+                entry.active = false;
+            }
+        }
+    }
+}
+
+enum ControlOrResult<T> {
+    Signaled,
+    Ready(T),
+}
+
+/// Races an async download I/O future against `pause_flag`/`cancel_flag` + `wake_notify`
+/// without requiring `tokio/macros`. Registers the waiter before re-checking flags to avoid lost wakeups.
+async fn race_download_control<F: std::future::Future>(
+    fut: F,
+    wake_notify: &tokio::sync::Notify,
+    pause_flag: &std::sync::atomic::AtomicBool,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> ControlOrResult<F::Output> {
+    use std::future::Future;
+    let mut fut = std::pin::pin!(fut);
+    let mut notified = std::pin::pin!(wake_notify.notified());
+    std::future::poll_fn(|cx| {
+        // Register waiter first, then check flags to guarantee no lost wakeup
+        let woke = notified.as_mut().poll(cx).is_ready();
+        if cancel_flag.load(Ordering::SeqCst) || pause_flag.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(ControlOrResult::Signaled);
+        }
+        if woke {
+            notified.set(wake_notify.notified());
+            let _ = notified.as_mut().poll(cx);
+            if cancel_flag.load(Ordering::SeqCst) || pause_flag.load(Ordering::SeqCst) {
+                return std::task::Poll::Ready(ControlOrResult::Signaled);
+            }
+        }
+        if let std::task::Poll::Ready(val) = fut.as_mut().poll(cx) {
+            return std::task::Poll::Ready(ControlOrResult::Ready(val));
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+async fn validate_download_url(raw: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|e| format!("Invalid download URL: {}", e))?;
     let scheme = parsed.scheme().to_lowercase();
     if scheme != "https" && scheme != "http" {
         return Err("Only http:// and https:// downloads are allowed".to_string());
@@ -1568,70 +1950,823 @@ async fn download_file_native(
         if is_restricted_network_host_async(host).await {
             return Err("Restricted network host".to_string());
         }
+    } else {
+        return Err("Download URL missing host".to_string());
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
     if is_unsafe_network_port(port) {
         return Err("Target port is blocked for security reasons".to_string());
     }
+    Ok(parsed)
+}
 
-    let mut resp = get_download_client()
-        .get(parsed.as_str())
-        .send()
+async fn run_resumable_download(
+    webview: &tauri::Webview,
+    registry: &DownloadRegistry,
+    download_id: String,
+    url: String,
+    final_filename: String,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    resume_offset: u64,
+    if_range_validator: Option<String>,
+    pause_flag: Arc<std::sync::atomic::AtomicBool>,
+    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    wake_notify: Arc<tokio::sync::Notify>,
+) -> Result<DownloadResult, String> {
+    let mut exit_guard = DownloadExitGuard {
+        registry,
+        download_id: download_id.clone(),
+        part_path: part_path.clone(),
+        cancel_flag: Arc::clone(&cancel_flag),
+        completed_or_handled: false,
+    };
+
+    let mark_inactive = |received: u64, total: Option<u64>, etag: Option<String>, lm: Option<String>| {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&part_path);
+            if let Ok(mut g) = registry.0.lock() {
+                g.remove(&download_id);
+            }
+            return;
+        }
+        if let Ok(mut g) = registry.0.lock() {
+            if let Some(entry) = g.get_mut(&download_id) {
+                entry.active = false;
+                entry.received_bytes = received;
+                if total.is_some() {
+                    entry.total_bytes = total;
+                }
+                if etag.is_some() {
+                    entry.etag = etag;
+                }
+                if lm.is_some() {
+                    entry.last_modified = lm;
+                }
+            }
+        }
+    };
+
+    let finalize_cancelled = |guard: &mut DownloadExitGuard<'_>, received: u64, total: Option<u64>| {
+        let _ = std::fs::remove_file(&part_path);
+        if let Ok(mut g) = registry.0.lock() {
+            g.remove(&download_id);
+        }
+        guard.completed_or_handled = true;
+        emit_shell_webview_event(
+            webview,
+            serde_json::json!({
+                "type": "download-progress",
+                "downloadId": download_id,
+                "receivedBytes": received,
+                "totalBytes": total,
+                "state": "cancelled"
+            }),
+        );
+        Ok(DownloadResult {
+            download_id: download_id.clone(),
+            filename: final_filename.clone(),
+            file_path: String::new(),
+            received_bytes: received as usize,
+            total_bytes: total.unwrap_or(received) as usize,
+            status: "cancelled".to_string(),
+            resumable: false,
+        })
+    };
+
+    let initial_url = validate_download_url(&url).await?;
+    let initial_origin = initial_url.origin();
+
+    if is_symlink_path(&part_path) || is_symlink_path(&final_path) {
+        return Err("Refusing to write download through a symbolic link".to_string());
+    }
+
+    let disk_offset: u64 = if resume_offset > 0 && !is_symlink_path(&part_path) {
+        std::fs::symlink_metadata(&part_path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.len().min(MAX_DOWNLOAD_BYTES as u64))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    // Manual async redirect loop (max 8 hops): every hop is SSRF-validated + DNS-pinned + socket-checked
+    let mut current_url = initial_url;
+    let mut resp_opt: Option<reqwest::Response> = None;
+    for hop in 0..=MAX_DOWNLOAD_REDIRECTS {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return finalize_cancelled(&mut exit_guard, disk_offset, None);
+        }
+        if pause_flag.load(Ordering::Relaxed) {
+            mark_inactive(disk_offset, None, None, None);
+            exit_guard.completed_or_handled = true;
+            emit_shell_webview_event(
+                webview,
+                serde_json::json!({
+                    "type": "download-progress",
+                    "downloadId": download_id,
+                    "receivedBytes": disk_offset,
+                    "totalBytes": serde_json::Value::Null,
+                    "state": "paused"
+                }),
+            );
+            return Ok(DownloadResult {
+                download_id,
+                filename: final_filename,
+                file_path: String::new(),
+                received_bytes: disk_offset as usize,
+                total_bytes: disk_offset as usize,
+                status: "paused".to_string(),
+                resumable: true,
+            });
+        }
+
+        let mut req = get_download_client().get(current_url.as_str());
+        if disk_offset > 0 {
+            req = req.header("Range", format!("bytes={}-", disk_offset));
+            if current_url.origin() == initial_origin {
+                if let Some(ref validator) = if_range_validator {
+                    if !validator.is_empty() && !validator.contains('\r') && !validator.contains('\n') {
+                        req = req.header("If-Range", validator.as_str());
+                    }
+                }
+            }
+        }
+
+        let send_res = match race_download_control(
+            req.send(),
+            &wake_notify,
+            &pause_flag,
+            &cancel_flag,
+        )
         .await
-        .map_err(|e| e.to_string())?;
+        {
+            ControlOrResult::Signaled => {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return finalize_cancelled(&mut exit_guard, disk_offset, None);
+                }
+                mark_inactive(disk_offset, None, None, None);
+                exit_guard.completed_or_handled = true;
+                emit_shell_webview_event(
+                    webview,
+                    serde_json::json!({
+                        "type": "download-progress",
+                        "downloadId": download_id,
+                        "receivedBytes": disk_offset,
+                        "totalBytes": serde_json::Value::Null,
+                        "state": "paused"
+                    }),
+                );
+                return Ok(DownloadResult {
+                    download_id,
+                    filename: final_filename,
+                    file_path: String::new(),
+                    received_bytes: disk_offset as usize,
+                    total_bytes: disk_offset as usize,
+                    status: "paused".to_string(),
+                    resumable: true,
+                });
+            }
+            ControlOrResult::Ready(r) => r,
+        };
 
-    // VULN-03 Anti-DNS Rebinding Guard: verify actual connected socket IP & port
-    if let Some(remote_addr) = resp.remote_addr() {
-        if is_restricted_ip(remote_addr.ip()) || is_unsafe_network_port(remote_addr.port()) {
-            return Err("Blocked DNS rebinding to restricted network socket".to_string());
+        let r = match send_res {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return finalize_cancelled(&mut exit_guard, disk_offset, None);
+                }
+                if pause_flag.load(Ordering::Relaxed) {
+                    mark_inactive(disk_offset, None, None, None);
+                    exit_guard.completed_or_handled = true;
+                    return Ok(DownloadResult {
+                        download_id,
+                        filename: final_filename,
+                        file_path: String::new(),
+                        received_bytes: disk_offset as usize,
+                        total_bytes: disk_offset as usize,
+                        status: "paused".to_string(),
+                        resumable: true,
+                    });
+                }
+                mark_inactive(disk_offset, None, None, None);
+                exit_guard.completed_or_handled = true;
+                if disk_offset > 0 {
+                    emit_shell_webview_event(
+                        webview,
+                        serde_json::json!({
+                            "type": "download-progress",
+                            "downloadId": download_id,
+                            "receivedBytes": disk_offset,
+                            "totalBytes": serde_json::Value::Null,
+                            "state": "interrupted",
+                            "error": e.to_string()
+                        }),
+                    );
+                    return Ok(DownloadResult {
+                        download_id,
+                        filename: final_filename,
+                        file_path: String::new(),
+                        received_bytes: disk_offset as usize,
+                        total_bytes: disk_offset as usize,
+                        status: "interrupted".to_string(),
+                        resumable: true,
+                    });
+                }
+                let _ = std::fs::remove_file(&part_path);
+                if let Ok(mut g) = registry.0.lock() {
+                    g.remove(&download_id);
+                }
+                return Err(e.to_string());
+            }
+        };
+
+        // Verify actual connected socket IP & port on EVERY hop (defense-in-depth over SsrfSafeDnsResolver)
+        if let Some(remote_addr) = r.remote_addr() {
+            if is_restricted_ip(remote_addr.ip()) || is_unsafe_network_port(remote_addr.port()) {
+                return Err("Blocked DNS rebinding to restricted network socket".to_string());
+            }
+        }
+
+        if r.status().is_redirection() {
+            if hop >= MAX_DOWNLOAD_REDIRECTS {
+                return Err("Too many download redirects".to_string());
+            }
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Redirect response missing Location header".to_string())?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|e| format!("Invalid redirect URL: {}", e))?;
+            current_url = validate_download_url(next_url.as_str()).await?;
+            continue;
+        }
+
+        resp_opt = Some(r);
+        break;
+    }
+
+    let mut resp = resp_opt.ok_or_else(|| "Download redirect loop did not terminate".to_string())?;
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return finalize_cancelled(&mut exit_guard, disk_offset, None);
+    }
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && disk_offset > 0 {
+        let _ = std::fs::remove_file(&part_path);
+        if let Ok(mut g) = registry.0.lock() {
+            g.remove(&download_id);
+        }
+        exit_guard.completed_or_handled = true;
+        return Err("Remote file range no longer satisfiable; please restart download".to_string());
+    }
+    if disk_offset == 0 && status != reqwest::StatusCode::OK {
+        let _ = std::fs::remove_file(&part_path);
+        if let Ok(mut g) = registry.0.lock() {
+            g.remove(&download_id);
+        }
+        exit_guard.completed_or_handled = true;
+        return Err(format!("Download failed with HTTP {}", status));
+    }
+    if disk_offset > 0 && status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+        mark_inactive(disk_offset, None, None, None);
+        exit_guard.completed_or_handled = true;
+        return Err(format!("Download resume failed with HTTP {}", status));
+    }
+
+    let resp_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 256);
+    let resp_lm = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 256);
+
+    let (append_mode, mut received_bytes, expected_total, expected_range_end) =
+        if disk_offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let cr = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_header);
+            match cr {
+                Some((start, end, total_opt)) if start == disk_offset => {
+                    let computed_total = total_opt
+                        .or_else(|| resp.content_length().map(|rem| disk_offset.saturating_add(rem)));
+                    if let Some(t) = computed_total {
+                        if t > MAX_DOWNLOAD_BYTES as u64 {
+                            mark_inactive(disk_offset, computed_total, resp_etag, resp_lm);
+                            exit_guard.completed_or_handled = true;
+                            return Err("Download exceeds 250 MB safety limit".to_string());
+                        }
+                    }
+                    (true, disk_offset, computed_total, Some(end))
+                }
+                _ => {
+                    mark_inactive(disk_offset, None, resp_etag, resp_lm);
+                    exit_guard.completed_or_handled = true;
+                    return Err("Server returned mismatched Content-Range on resume".to_string());
+                }
+            }
+        } else {
+            let total_opt = resp.content_length();
+            if let Some(t) = total_opt {
+                if t > MAX_DOWNLOAD_BYTES as u64 {
+                    let _ = std::fs::remove_file(&part_path);
+                    if let Ok(mut g) = registry.0.lock() {
+                        g.remove(&download_id);
+                    }
+                    exit_guard.completed_or_handled = true;
+                    return Err("Download exceeds 250 MB safety limit".to_string());
+                }
+            }
+            (false, 0u64, total_opt, None)
+        };
+
+    let mut file = open_part_file_secure(&part_path, false, append_mode)?;
+
+    let mut last_emit = Instant::now();
+    let mut bytes_since_emit: u64 = 0;
+
+    emit_shell_webview_event(
+        webview,
+        serde_json::json!({
+            "type": "download-progress",
+            "downloadId": download_id,
+            "receivedBytes": received_bytes,
+            "totalBytes": expected_total,
+            "state": "downloading"
+        }),
+    );
+
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            drop(file);
+            return finalize_cancelled(&mut exit_guard, received_bytes, expected_total);
+        }
+
+        if pause_flag.load(Ordering::Relaxed) {
+            let _ = file.flush();
+            drop(file);
+            mark_inactive(received_bytes, expected_total, resp_etag, resp_lm);
+            exit_guard.completed_or_handled = true;
+            emit_shell_webview_event(
+                webview,
+                serde_json::json!({
+                    "type": "download-progress",
+                    "downloadId": download_id,
+                    "receivedBytes": received_bytes,
+                    "totalBytes": expected_total,
+                    "state": "paused"
+                }),
+            );
+            return Ok(DownloadResult {
+                download_id,
+                filename: final_filename,
+                file_path: String::new(),
+                received_bytes: received_bytes as usize,
+                total_bytes: expected_total.unwrap_or(received_bytes) as usize,
+                status: "paused".to_string(),
+                resumable: true,
+            });
+        }
+
+        let next_chunk = match race_download_control(
+            resp.chunk(),
+            &wake_notify,
+            &pause_flag,
+            &cancel_flag,
+        )
+        .await
+        {
+            ControlOrResult::Signaled => continue,
+            ControlOrResult::Ready(c) => c,
+        };
+
+        match next_chunk {
+            Ok(Some(chunk)) => {
+                received_bytes = received_bytes.saturating_add(chunk.len() as u64);
+                if received_bytes > MAX_DOWNLOAD_BYTES as u64 {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    if let Ok(mut g) = registry.0.lock() {
+                        g.remove(&download_id);
+                    }
+                    exit_guard.completed_or_handled = true;
+                    return Err("Download exceeded 250 MB safety limit".to_string());
+                }
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
+                    mark_inactive(received_bytes, expected_total, resp_etag, resp_lm);
+                    exit_guard.completed_or_handled = true;
+                    return Err(format!("Failed while writing download: {}", e));
+                }
+                bytes_since_emit = bytes_since_emit.saturating_add(chunk.len() as u64);
+                if bytes_since_emit >= 128 * 1024 || last_emit.elapsed() >= Duration::from_millis(120) {
+                    bytes_since_emit = 0;
+                    last_emit = Instant::now();
+                    emit_shell_webview_event(
+                        webview,
+                        serde_json::json!({
+                            "type": "download-progress",
+                            "downloadId": download_id,
+                            "receivedBytes": received_bytes,
+                            "totalBytes": expected_total,
+                            "state": "downloading"
+                        }),
+                    );
+                }
+            }
+            Ok(None) => break,
+            Err(net_err) => {
+                let _ = file.flush();
+                drop(file);
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return finalize_cancelled(&mut exit_guard, received_bytes, expected_total);
+                }
+                if pause_flag.load(Ordering::Relaxed) {
+                    mark_inactive(received_bytes, expected_total, resp_etag, resp_lm);
+                    exit_guard.completed_or_handled = true;
+                    emit_shell_webview_event(
+                        webview,
+                        serde_json::json!({
+                            "type": "download-progress",
+                            "downloadId": download_id,
+                            "receivedBytes": received_bytes,
+                            "totalBytes": expected_total,
+                            "state": "paused"
+                        }),
+                    );
+                    return Ok(DownloadResult {
+                        download_id,
+                        filename: final_filename,
+                        file_path: String::new(),
+                        received_bytes: received_bytes as usize,
+                        total_bytes: expected_total.unwrap_or(received_bytes) as usize,
+                        status: "paused".to_string(),
+                        resumable: true,
+                    });
+                }
+                // Network dropped mid-stream: preserve .crownpart on disk for seamless HTTP Range resume!
+                mark_inactive(received_bytes, expected_total, resp_etag, resp_lm);
+                exit_guard.completed_or_handled = true;
+                emit_shell_webview_event(
+                    webview,
+                    serde_json::json!({
+                        "type": "download-progress",
+                        "downloadId": download_id,
+                        "receivedBytes": received_bytes,
+                        "totalBytes": expected_total,
+                        "state": "interrupted",
+                        "error": net_err.to_string()
+                    }),
+                );
+                return Ok(DownloadResult {
+                    download_id,
+                    filename: final_filename,
+                    file_path: String::new(),
+                    received_bytes: received_bytes as usize,
+                    total_bytes: expected_total.unwrap_or(received_bytes) as usize,
+                    status: "interrupted".to_string(),
+                    resumable: true,
+                });
+            }
         }
     }
 
-    // SEC-02: Post-redirect scheme & host verification
-    let final_scheme = resp.url().scheme().to_lowercase();
-    if final_scheme != "https" && final_scheme != "http" {
-        return Err("Redirected to unsupported URL scheme".to_string());
+    let _ = file.flush();
+    drop(file);
+
+    // Check cancellation one final time before committing the file to disk
+    if cancel_flag.load(Ordering::Relaxed) {
+        return finalize_cancelled(&mut exit_guard, received_bytes, expected_total);
     }
-    if let Some(final_host) = resp.url().host_str() {
-        if is_restricted_network_host_async(final_host).await {
-            return Err("Redirected to restricted network address".to_string());
+
+    // Verify transfer completeness (prevent truncated 206 sub-range or premature EOF from finalizing as completed)
+    let is_truncated = expected_total.map_or(false, |t| received_bytes < t)
+        || expected_range_end.map_or(false, |end| received_bytes < end.saturating_add(1));
+    if is_truncated {
+        mark_inactive(received_bytes, expected_total, resp_etag, resp_lm);
+        exit_guard.completed_or_handled = true;
+        emit_shell_webview_event(
+            webview,
+            serde_json::json!({
+                "type": "download-progress",
+                "downloadId": download_id,
+                "receivedBytes": received_bytes,
+                "totalBytes": expected_total,
+                "state": "interrupted",
+                "error": "Transfer ended early before reaching expected file size"
+            }),
+        );
+        return Ok(DownloadResult {
+            download_id,
+            filename: final_filename,
+            file_path: String::new(),
+            received_bytes: received_bytes as usize,
+            total_bytes: expected_total.unwrap_or(received_bytes) as usize,
+            status: "interrupted".to_string(),
+            resumable: true,
+        });
+    }
+
+    if is_symlink_path(&part_path) || is_symlink_path(&final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        if let Ok(mut g) = registry.0.lock() {
+            g.remove(&download_id);
         }
+        exit_guard.completed_or_handled = true;
+        return Err("Refusing to finalize download through a symbolic link".to_string());
     }
 
-    if !resp.status().is_success() {
-        return Err(format!("Download failed with HTTP {}", resp.status()));
-    }
+    let (resolved_name, resolved_final_path) = if path_slot_occupied(&final_path) {
+        resolve_unique_download_path(
+            final_path.parent().unwrap_or_else(|| Path::new(".")),
+            &final_filename,
+        )
+    } else {
+        (final_filename.clone(), final_path.clone())
+    };
 
-    if let Some(len) = resp.content_length() {
-        if len > MAX_DOWNLOAD_BYTES as u64 {
-            return Err("Download exceeds 250 MB safety limit".to_string());
+    if is_symlink_path(&resolved_final_path) {
+        let _ = std::fs::remove_file(&part_path);
+        if let Ok(mut g) = registry.0.lock() {
+            g.remove(&download_id);
         }
+        exit_guard.completed_or_handled = true;
+        return Err("Refusing to finalize download over a symbolic link".to_string());
     }
 
-    let base_filename = sanitize_filename(&suggested_name);
-    let target_dir = resolve_downloads_dir();
-    let (final_filename, dest_path) = resolve_unique_download_path(&target_dir, &base_filename);
+    std::fs::rename(&part_path, &resolved_final_path).map_err(|e| {
+        mark_inactive(received_bytes, expected_total, resp_etag.clone(), resp_lm.clone());
+        exit_guard.completed_or_handled = true;
+        format!("Failed to finalize downloaded file: {}", e)
+    })?;
 
-    let mut file = File::create(&dest_path).map_err(|e| format!("Failed to create file: {}", e))?;
-    let mut total_bytes: usize = 0;
-
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MAX_DOWNLOAD_BYTES {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err("Download exceeded 250 MB safety limit".to_string());
-        }
-        file.write_all(&chunk).map_err(|e| {
-            let _ = std::fs::remove_file(&dest_path);
-            format!("Failed while writing download: {}", e)
-        })?;
+    if let Ok(mut g) = registry.0.lock() {
+        g.remove(&download_id);
     }
+    exit_guard.completed_or_handled = true;
+
+    emit_shell_webview_event(
+        webview,
+        serde_json::json!({
+            "type": "download-progress",
+            "downloadId": download_id,
+            "receivedBytes": received_bytes,
+            "totalBytes": received_bytes,
+            "state": "completed"
+        }),
+    );
 
     Ok(DownloadResult {
-        filename: final_filename,
-        file_path: dest_path.to_string_lossy().to_string(),
-        total_bytes,
+        download_id,
+        filename: resolved_name,
+        file_path: resolved_final_path.to_string_lossy().to_string(),
+        received_bytes: received_bytes as usize,
+        total_bytes: received_bytes as usize,
+        status: "completed".to_string(),
+        resumable: false,
     })
+}
+
+#[tauri::command]
+async fn download_file_native(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    url: String,
+    suggested_name: String,
+    download_id: Option<String>,
+    registry: tauri::State<'_, DownloadRegistry>,
+) -> Result<DownloadResult, String> {
+    require_shell_webview(&webview)?;
+    let owner_window_label = webview.window().label().to_string();
+    let dl_id = sanitize_download_id(download_id.as_deref());
+    let base_filename = sanitize_filename(&suggested_name);
+    let target_dir = resolve_downloads_dir(&app)?;
+
+    let pause_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wake_notify = Arc::new(tokio::sync::Notify::new());
+
+    // Atomically check concurrency cap, reject duplicate IDs, and reserve .crownpart on disk under mutex
+    let (final_filename, dest_path, part_path) = {
+        let mut guard = registry.0.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.contains_key(&dl_id) {
+            return Err("Download ID already exists".to_string());
+        }
+        let active_count = guard.values().filter(|v| v.active).count();
+        if active_count >= MAX_ACTIVE_DOWNLOADS {
+            return Err("Too many concurrent downloads active".to_string());
+        }
+        if guard.len() >= 64 {
+            let stale_ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, v)| !v.active)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for stale_id in stale_ids {
+                if let Some(removed) = guard.remove(&stale_id) {
+                    let _ = std::fs::remove_file(removed.part_path);
+                }
+            }
+        }
+
+        let (fname, dpath) = resolve_unique_download_path(&target_dir, &base_filename);
+        let mut part_os = dpath.as_os_str().to_os_string();
+        part_os.push(".crownpart");
+        let ppath = PathBuf::from(part_os);
+
+        // Atomic create_new(true) reservation eliminates concurrent same-filename & TOCTOU symlink races
+        let _reserved = open_part_file_secure(&ppath, true, false)?;
+
+        guard.insert(
+            dl_id.clone(),
+            ActiveDownloadEntry {
+                owner_window_label,
+                url: url.clone(),
+                final_filename: fname.clone(),
+                final_path: dpath.clone(),
+                part_path: ppath.clone(),
+                etag: None,
+                last_modified: None,
+                received_bytes: 0,
+                total_bytes: None,
+                pause_flag: Arc::clone(&pause_flag),
+                cancel_flag: Arc::clone(&cancel_flag),
+                wake_notify: Arc::clone(&wake_notify),
+                active: true,
+            },
+        );
+        (fname, dpath, ppath)
+    };
+
+    run_resumable_download(
+        &webview,
+        &registry,
+        dl_id,
+        url,
+        final_filename,
+        dest_path,
+        part_path,
+        0,
+        None,
+        pause_flag,
+        cancel_flag,
+        wake_notify,
+    )
+    .await
+}
+
+#[tauri::command]
+fn pause_download_native(
+    webview: tauri::Webview,
+    download_id: String,
+    registry: tauri::State<'_, DownloadRegistry>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    let caller_win = webview.window().label().to_string();
+    let guard = registry.0.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = guard.get(download_id.trim()) {
+        if entry.owner_window_label != caller_win {
+            return Err("Download belongs to another window".to_string());
+        }
+        entry.pause_flag.store(true, Ordering::SeqCst);
+        entry.wake_notify.notify_waiters();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_download_native(
+    webview: tauri::Webview,
+    download_id: String,
+    registry: tauri::State<'_, DownloadRegistry>,
+) -> Result<DownloadResult, String> {
+    require_shell_webview(&webview)?;
+    let caller_win = webview.window().label().to_string();
+    let dl_id = sanitize_download_id(Some(&download_id));
+
+    let (
+        url,
+        final_filename,
+        final_path,
+        part_path,
+        resume_offset,
+        validator,
+        pause_flag,
+        cancel_flag,
+        wake_notify,
+    ) = {
+        let mut guard = registry.0.lock().unwrap_or_else(|p| p.into_inner());
+        let active_count = guard.values().filter(|v| v.active).count();
+        if active_count >= MAX_ACTIVE_DOWNLOADS {
+            return Err("Too many concurrent downloads active".to_string());
+        }
+        let entry = guard
+            .get_mut(&dl_id)
+            .ok_or_else(|| "Download cannot be resumed (entry not found)".to_string())?;
+        if entry.owner_window_label != caller_win {
+            return Err("Download belongs to another window".to_string());
+        }
+        if entry.active {
+            return Err("Download is already active".to_string());
+        }
+        entry.pause_flag.store(false, Ordering::Relaxed);
+        entry.cancel_flag.store(false, Ordering::Relaxed);
+        entry.active = true;
+        let validator = entry.etag.clone().or_else(|| entry.last_modified.clone());
+        (
+            entry.url.clone(),
+            entry.final_filename.clone(),
+            entry.final_path.clone(),
+            entry.part_path.clone(),
+            entry.received_bytes,
+            validator,
+            Arc::clone(&entry.pause_flag),
+            Arc::clone(&entry.cancel_flag),
+            Arc::clone(&entry.wake_notify),
+        )
+    };
+
+    run_resumable_download(
+        &webview,
+        &registry,
+        dl_id,
+        url,
+        final_filename,
+        final_path,
+        part_path,
+        resume_offset,
+        validator,
+        pause_flag,
+        cancel_flag,
+        wake_notify,
+    )
+    .await
+}
+
+#[tauri::command]
+fn cancel_download_native(
+    webview: tauri::Webview,
+    download_id: String,
+    registry: tauri::State<'_, DownloadRegistry>,
+) -> Result<(), String> {
+    require_shell_webview(&webview)?;
+    let caller_win = webview.window().label().to_string();
+    let mut guard = registry.0.lock().unwrap_or_else(|p| p.into_inner());
+    let key = download_id.trim().to_string();
+    if let Some(entry) = guard.get(&key) {
+        if entry.owner_window_label != caller_win {
+            return Err("Download belongs to another window".to_string());
+        }
+        entry.cancel_flag.store(true, Ordering::SeqCst);
+        entry.wake_notify.notify_waiters();
+        if !entry.active {
+            let part = entry.part_path.clone();
+            guard.remove(&key);
+            let _ = std::fs::remove_file(part);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(desktop)]
+fn collect_physical_monitors(app: &tauri::AppHandle) -> Vec<window_state::PhysicalMonitorRect> {
+    let mut out = Vec::new();
+    let to_rect = |m: &tauri::Monitor| -> window_state::PhysicalMonitorRect {
+        let pos = m.position();
+        let size = m.size();
+        window_state::PhysicalMonitorRect {
+            x: pos.x,
+            y: pos.y,
+            width: size.width as i32,
+            height: size.height as i32,
+            scale_factor: m.scale_factor().max(0.5),
+        }
+    };
+    let primary_rect = app.primary_monitor().ok().flatten().map(|m| to_rect(&m));
+    if let Some(p) = primary_rect {
+        out.push(p);
+    }
+    if let Ok(list) = app.available_monitors() {
+        for m in list {
+            let r = to_rect(&m);
+            if Some(r) != primary_rect {
+                out.push(r);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(desktop)]
@@ -1640,9 +2775,7 @@ fn create_browser_window(
     win_label: &str,
     title: &str,
     app_url: WebviewUrl,
-    width: f64,
-    height: f64,
-    position: Option<(f64, f64)>,
+    geom: &window_state::LaunchWindowGeometry,
     incognito: bool,
 ) -> Result<(), String> {
     let bg_color = if incognito {
@@ -1651,20 +2784,31 @@ fn create_browser_window(
         Color(19, 20, 23, 255)
     };
 
-    let mut win_builder = WindowBuilder::new(app, win_label)
+    // Register before build() so initial OS Resized events stay synchronized with monotonic seq.
+    if let Some(ws_mgr) = app.try_state::<window_state::WindowStateManager>() {
+        ws_mgr.register_window(win_label, geom);
+    }
+
+    let window = WindowBuilder::new(app, win_label)
         .title(title)
         .decorations(false)
         .visible(false)
         .background_color(bg_color)
-        .inner_size(width, height)
-        .min_inner_size(360.0, 540.0)
-        .resizable(true);
+        .inner_size(geom.width, geom.height)
+        .min_inner_size(window_state::MIN_WINDOW_WIDTH, window_state::MIN_WINDOW_HEIGHT)
+        .resizable(true)
+        .build()
+        .map_err(|e| {
+            if let Some(ws_mgr) = app.try_state::<window_state::WindowStateManager>() {
+                ws_mgr.persist_on_close(win_label, true, true);
+            }
+            e.to_string()
+        })?;
 
-    if let Some((px, py)) = position {
-        win_builder = win_builder.position(px, py);
+    // Apply physical virtual-desktop coordinates directly (preserves mixed-DPI & negative left/top monitors).
+    if let Some((px, py)) = geom.physical_position {
+        let _ = window.set_position(tauri::PhysicalPosition::new(px, py));
     }
-
-    let window = win_builder.build().map_err(|e| e.to_string())?;
 
     let shell_label = if win_label == "main" {
         "shell".to_string()
@@ -1690,17 +2834,111 @@ fn create_browser_window(
             true
         });
 
+    // Pass the window's actual built inner_size so wry's auto_resize locks an exact 1.0 x 1.0 ratio.
+    let actual_inner = window
+        .inner_size()
+        .map(|s| tauri::Size::Physical(s))
+        .unwrap_or_else(|_| tauri::Size::Logical(LogicalSize::new(geom.width, geom.height)));
+
     window
-        .add_child(
-            shell_builder,
-            LogicalPosition::new(0.0, 0.0),
-            LogicalSize::new(width, height),
-        )
+        .add_child(shell_builder, LogicalPosition::new(0.0, 0.0), actual_inner)
         .map_err(|e| e.to_string())?;
 
-    let _ = window.show();
+    if geom.maximized {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = window.maximize();
+            let _ = window.show();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = window.show();
+            let _ = window.maximize();
+        }
+    } else {
+        let _ = window.show();
+    }
     let _ = window.set_focus();
     Ok(())
+}
+
+#[cfg(desktop)]
+fn spawn_browser_window_with_state(
+    app: &tauri::AppHandle,
+    win_label: &str,
+    title: &str,
+    app_url: WebviewUrl,
+    caller_window_label: Option<&str>,
+    explicit_phys_pos: Option<(i32, i32)>,
+    cascade_if_restored: bool,
+    incognito: bool,
+) -> Result<(), String> {
+    let monitors = collect_physical_monitors(app);
+    let geom = if let Some(ws_mgr) = app.try_state::<window_state::WindowStateManager>() {
+        ws_mgr.resolve_launch_geometry(
+            caller_window_label,
+            &monitors,
+            explicit_phys_pos,
+            cascade_if_restored,
+        )
+    } else {
+        window_state::LaunchWindowGeometry {
+            width: window_state::DEFAULT_WINDOW_WIDTH,
+            height: window_state::DEFAULT_WINDOW_HEIGHT,
+            physical_position: explicit_phys_pos,
+            maximized: false,
+        }
+    };
+    create_browser_window(app, win_label, title, app_url, &geom, incognito)
+}
+
+const MAX_OPEN_WINDOWS: usize = 32;
+
+#[cfg(desktop)]
+fn spawn_window_for_intent(
+    app: &tauri::AppHandle,
+    intent: windows_shell::LaunchIntent,
+    is_initial_startup: bool,
+) -> Result<(), String> {
+    let open_count = app.windows().len();
+    if open_count >= MAX_OPEN_WINDOWS {
+        return Err("Maximum open window limit reached".to_string());
+    }
+    let has_existing_windows = open_count > 0;
+    match intent {
+        windows_shell::LaunchIntent::NewIncognito => {
+            let id = INCOGNITO_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let label = format!("incognito-{}", id);
+            spawn_browser_window_with_state(
+                app,
+                &label,
+                "Crown Browser (Incognito)",
+                WebviewUrl::App("index.html?incognito=1".into()),
+                None,
+                None,
+                has_existing_windows,
+                true,
+            )
+        }
+        windows_shell::LaunchIntent::Default | windows_shell::LaunchIntent::NewWindow => {
+            let label = if is_initial_startup && app.get_window("main").is_none() {
+                "main".to_string()
+            } else {
+                let id = INCOGNITO_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!("crown-win-{}", id)
+            };
+            spawn_browser_window_with_state(
+                app,
+                &label,
+                "Crown Browser",
+                WebviewUrl::default(),
+                None,
+                None,
+                has_existing_windows,
+                false,
+            )
+        }
+    }
 }
 
 #[tauri::command]
@@ -1709,25 +2947,27 @@ async fn open_incognito_window(
     app: tauri::AppHandle,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    let caller_win = webview.window().label().to_string();
     let id = INCOGNITO_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
     let label = format!("incognito-{}", id);
 
     #[cfg(desktop)]
     {
-        return create_browser_window(
+        return spawn_browser_window_with_state(
             &app,
             &label,
             "Crown Browser (Incognito)",
             WebviewUrl::App("index.html?incognito=1".into()),
-            1200.0,
-            800.0,
+            Some(&caller_win),
             None,
+            true,
             true,
         );
     }
 
     #[cfg(not(desktop))]
     {
+        let _ = caller_win;
         let win_builder = WebviewWindowBuilder::new(
             &app,
             label,
@@ -1749,6 +2989,8 @@ async fn open_new_window(
     y: Option<f64>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    let caller_win_obj = webview.window();
+    let caller_win = caller_win_obj.label().to_string();
     let id = INCOGNITO_WINDOW_COUNTER.fetch_add(1, Ordering::Relaxed);
     let label = format!("crown-win-{}", id);
 
@@ -1769,29 +3011,41 @@ async fn open_new_window(
         }
     }
 
+    // Preserve negative coordinates for left/top secondary monitors (convert screen CSS px using caller scale).
+    #[cfg(desktop)]
+    let scale = caller_win_obj.scale_factor().unwrap_or(1.0).max(0.5);
+    #[cfg(not(desktop))]
+    let scale = 1.0_f64;
+
     let pos = match (x, y) {
-        (Some(px), Some(py)) if px.is_finite() && py.is_finite() => {
-            Some((px.max(0.0), py.max(0.0)))
+        (Some(px), Some(py))
+            if px.is_finite()
+                && py.is_finite()
+                && px.abs() <= 32768.0
+                && py.abs() <= 32768.0 =>
+        {
+            Some(((px * scale).round() as i32, (py * scale).round() as i32))
         }
         _ => None,
     };
 
     #[cfg(desktop)]
     {
-        return create_browser_window(
+        return spawn_browser_window_with_state(
             &app,
             &label,
             "Crown Browser",
             WebviewUrl::App(app_path.into()),
-            1160.0,
-            780.0,
+            Some(&caller_win),
             pos,
+            pos.is_none(),
             false,
         );
     }
 
     #[cfg(not(desktop))]
     {
+        let _ = (caller_win, pos);
         let win_builder = WebviewWindowBuilder::new(
             &app,
             label,
@@ -1801,6 +3055,24 @@ async fn open_new_window(
         win_builder.build().map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+pub fn is_allowed_crx_redirect_url(url: &Url) -> bool {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "clients2.google.com" | "clients2.googleusercontent.com" | "dl.google.com"
+    ) || h.ends_with(".googleusercontent.com")
+        || h.ends_with(".gvt1.com")
 }
 
 // Download a Chrome Web Store CRX3/CRX2 package by its 32-char extension ID ([a-p]{32})
@@ -1820,18 +3092,50 @@ async fn fetch_chrome_crx(
         clean_id
     );
 
-    let mut resp = get_download_client()
-        .get(&crx_url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach Chrome Web Store: {}", e))?;
-
-    // SEC-02 Anti-DNS Rebinding Guard: verify actual connected socket IP & port
-    if let Some(remote_addr) = resp.remote_addr() {
-        if is_restricted_ip(remote_addr.ip()) || is_unsafe_network_port(remote_addr.port()) {
-            return Err("Blocked DNS rebinding to restricted network socket".to_string());
+    // Follow Google's CRX 302 redirect safely (max 8 hops) pinned to HTTPS:443 Google CRX CDN hosts
+    let mut current_url = validate_download_url(&crx_url).await?;
+    let mut resp_opt: Option<reqwest::Response> = None;
+    for hop in 0..=MAX_DOWNLOAD_REDIRECTS {
+        if !is_allowed_crx_redirect_url(&current_url) {
+            return Err("Blocked Chrome Web Store redirect to untrusted host or port".to_string());
         }
+        let r = get_download_client()
+            .get(current_url.as_str())
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach Chrome Web Store: {}", e))?;
+
+        // SEC-02 Anti-DNS Rebinding Guard: verify actual connected socket IP & port on every hop
+        if let Some(remote_addr) = r.remote_addr() {
+            if is_restricted_ip(remote_addr.ip()) || is_unsafe_network_port(remote_addr.port()) {
+                return Err("Blocked DNS rebinding to restricted network socket".to_string());
+            }
+        }
+
+        if r.status().is_redirection() {
+            if hop >= MAX_DOWNLOAD_REDIRECTS {
+                return Err("Too many redirects from Chrome Web Store".to_string());
+            }
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "Chrome Web Store redirect missing Location header".to_string())?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|e| format!("Invalid Chrome Web Store redirect URL: {}", e))?;
+            if !is_allowed_crx_redirect_url(&next_url) {
+                return Err("Chrome Web Store redirected to untrusted host or port".to_string());
+            }
+            current_url = validate_download_url(next_url.as_str()).await?;
+            continue;
+        }
+
+        resp_opt = Some(r);
+        break;
     }
+
+    let mut resp = resp_opt.ok_or_else(|| "Chrome Web Store redirect loop did not complete".to_string())?;
 
     if !resp.status().is_success() {
         return Err(format!("Chrome Web Store returned HTTP {}", resp.status()));
@@ -1852,8 +3156,8 @@ async fn fetch_chrome_crx(
         out.extend_from_slice(&chunk);
     }
 
-    if out.len() < 22 {
-        return Err("Chrome Web Store returned an empty package for this ID".to_string());
+    if out.len() < 22 || !out.starts_with(b"Cr24") {
+        return Err("Chrome Web Store did not return a valid CRX package for this ID".to_string());
     }
 
     Ok(out)
@@ -3068,6 +4372,7 @@ mod win_stream {
 #[tauri::command]
 fn sync_shield_config(
     webview: tauri::Webview,
+    app: tauri::AppHandle,
     state: tauri::State<'_, ShieldRuntimeState>,
     shields_enabled: bool,
     block_ads: bool,
@@ -3078,12 +4383,16 @@ fn sync_shield_config(
     per_site_shields: HashMap<String, bool>,
 ) -> Result<(), String> {
     require_shell_webview(&webview)?;
+    // Incognito windows never mutate global ShieldRuntimeState or write persistent filter caches.
+    if webview.window().label().starts_with("incognito-") {
+        return Ok(());
+    }
     let prev = state
         .0
         .read()
         .map(|g| Arc::clone(&*g))
         .unwrap_or_else(|_| Arc::new(ShieldRuntimeConfig::default()));
-    let next = ShieldRuntimeConfig {
+    let next = Arc::new(ShieldRuntimeConfig {
         shields_enabled,
         block_ads,
         block_trackers,
@@ -3091,20 +4400,55 @@ fn sync_shield_config(
         ad_domains: if ad_domains.is_empty() {
             prev.ad_domains.clone()
         } else {
-            ad_domains.into_iter().map(|d| d.to_lowercase()).collect()
+            ad_domains
+                .into_iter()
+                .filter(|d| d.len() <= 253)
+                .take(5_000)
+                .map(|d| d.to_lowercase())
+                .collect()
         },
         tracker_domains: if tracker_domains.is_empty() {
             prev.tracker_domains.clone()
         } else {
-            tracker_domains.into_iter().map(|d| d.to_lowercase()).collect()
+            tracker_domains
+                .into_iter()
+                .filter(|d| d.len() <= 253)
+                .take(5_000)
+                .map(|d| d.to_lowercase())
+                .collect()
         },
         per_site_shields: per_site_shields
             .into_iter()
+            .filter(|(k, _)| k.len() <= 253)
+            .take(512)
             .map(|(k, v)| (k.to_lowercase(), v))
             .collect(),
-    };
-    let mut guard = state.0.write().map_err(|e| e.to_string())?;
-    *guard = Arc::new(next);
+    });
+    {
+        let mut guard = state.0.write().map_err(|e| e.to_string())?;
+        *guard = Arc::clone(&next);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let cache_dir = app.path().app_data_dir().ok();
+        let incog_cfg = ShieldRuntimeConfig {
+            per_site_shields: HashMap::new(),
+            ..(*next).clone()
+        };
+        for (label, wv) in app.webviews() {
+            if !is_shell_webview_label(&label) {
+                let effective_cfg = if label.starts_with("incognito-") {
+                    &incog_cfg
+                } else {
+                    &*next
+                };
+                content_blocker::apply_to_webview(&wv, effective_cfg, cache_dir.as_deref());
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = app;
     Ok(())
 }
 
@@ -4776,6 +6120,8 @@ async fn open_or_navigate_tab_webview(
 
     let label_load = label.clone();
     let label_title = label.clone();
+    let shield_arc_nav = Arc::clone(&app.state::<ShieldRuntimeState>().0);
+    let shield_arc_new = Arc::clone(&app.state::<ShieldRuntimeState>().0);
 
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed))
         .disable_drag_drop_handler()
@@ -4805,8 +6151,12 @@ async fn open_or_navigate_tab_webview(
                     return false;
                 }
             }
+            let live_shield_on = shield_arc_nav
+                .read()
+                .map(|g| g.shields_enabled)
+                .unwrap_or(shield_enabled);
             let ev = evaluate_url_internal(nav_url.as_str());
-            if shield_enabled && ev.blocked {
+            if live_shield_on && ev.blocked {
                 return false;
             }
             true
@@ -4919,7 +6269,11 @@ async fn open_or_navigate_tab_webview(
             };
 
             // Known ad / tracker destinations are ALWAYS blocked (even on popup-allowed sites).
-            if shield_enabled && !is_blank && evaluate_url_internal(new_url.as_str()).blocked {
+            let live_shield_on = shield_arc_new
+                .read()
+                .map(|g| g.shields_enabled)
+                .unwrap_or(shield_enabled);
+            if live_shield_on && !is_blank && evaluate_url_internal(new_url.as_str()).blocked {
                 report("shield");
                 return NewWindowResponse::Deny;
             }
@@ -5007,6 +6361,26 @@ async fn open_or_navigate_tab_webview(
 
     if let Some(z) = zoom {
         let _ = child.set_zoom(z.clamp(0.25, 5.0));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let raw_cfg = app
+            .state::<ShieldRuntimeState>()
+            .0
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::new(ShieldRuntimeConfig::default()));
+        let cache_dir = app.path().app_data_dir().ok();
+        if incognito {
+            let incog_cfg = ShieldRuntimeConfig {
+                per_site_shields: HashMap::new(),
+                ..(*raw_cfg).clone()
+            };
+            content_blocker::apply_to_webview(&child, &incog_cfg, cache_dir.as_deref());
+        } else {
+            content_blocker::apply_to_webview(&child, &raw_cfg, cache_dir.as_deref());
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -5579,6 +6953,7 @@ async fn close_tab_webview(
     if let Ok(mut secs) = webview_frame_secrets().lock() {
         secs.remove(&label);
     }
+    content_blocker::cleanup_webview_state(&label);
     if let Some(wv) = app.get_webview(&label) {
         let _ = wv.hide();
         let _ = wv.close();
@@ -5623,6 +6998,7 @@ async fn close_profile_webviews(
     if let Ok(mut secs) = webview_frame_secrets().lock() {
         secs.retain(|k, _| !k.starts_with(&prefix));
     }
+    content_blocker::cleanup_window_webviews(&prefix);
     for (_, wv) in matching {
         let _ = wv.hide();
         let _ = wv.close();
@@ -6006,6 +7382,7 @@ async fn delete_web_profile_data(
         }
     }
     let marker = webview_profile_marker(&safe_id);
+    content_blocker::clear_cached_filters(app.path().app_data_dir().ok().as_deref());
     {
         let _lifecycle_guard = webview_lifecycle_lock().lock().await;
         let matching: Vec<(String, tauri::Webview)> = app
@@ -6025,6 +7402,7 @@ async fn delete_web_profile_data(
         if let Ok(mut secs) = webview_frame_secrets().lock() {
             secs.retain(|k, _| !k.contains(&marker));
         }
+        content_blocker::cleanup_matching_webviews(&marker);
         for (_, wv) in matching {
             let _ = wv.hide();
             let _ = wv.close();
@@ -6186,6 +7564,10 @@ fn relaunch_app(webview: tauri::Webview, app: tauri::AppHandle) -> Result<(), St
         guard.take()
     };
 
+    if let Some(ws_mgr) = app.try_state::<window_state::WindowStateManager>() {
+        ws_mgr.persist_current_normal();
+    }
+
     if let Some((update, bytes)) = pending {
         update.install(&bytes).map_err(|e| e.to_string())?;
     }
@@ -6228,28 +7610,57 @@ pub fn run() {
             let app_data_dir = app
                 .path()
                 .app_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("."));
+                .unwrap_or_else(|_| std::env::temp_dir().join("crown-browser-data"));
+
+            #[cfg(desktop)]
+            let launch_intent = windows_shell::parse_launch_intent(std::env::args());
+
+            #[cfg(target_os = "windows")]
+            {
+                match windows_shell::try_acquire_or_forward(&app_data_dir, launch_intent) {
+                    windows_shell::SingleInstanceOutcome::Forwarded => {
+                        // Forwarded Jump List / shortcut intent to running Crown instance; exit cleanly.
+                        std::process::exit(0);
+                    }
+                    windows_shell::SingleInstanceOutcome::Primary(single_inst_guard) => {
+                        let app_handle_ipc = app.handle().clone();
+                        windows_shell::start_single_instance_listener(
+                            &single_inst_guard,
+                            move |intent| {
+                                let handle = app_handle_ipc.clone();
+                                let _ = app_handle_ipc.run_on_main_thread(move || {
+                                    let _ = spawn_window_for_intent(&handle, intent, false);
+                                });
+                            },
+                        );
+                        app.manage(single_inst_guard);
+                    }
+                    windows_shell::SingleInstanceOutcome::FallbackStandalone => {
+                        // Proceed standalone so mutex/pipe edge cases never silently kill startup.
+                    }
+                }
+
+                let jump_list_dir = app_data_dir.clone();
+                std::thread::spawn(move || {
+                    windows_shell::register_windows_jump_list(&jump_list_dir);
+                });
+            }
 
             app.manage(cookie_jar::SystemCookieJar::new(&app_data_dir));
             app.manage(crypto_vault::SystemVault::new(&app_data_dir));
             app.manage(crypto_vault::PendingCredentialStore::default());
             app.manage(ShieldRuntimeState::default());
             app.manage(PopupPermissionState::default());
+            app.manage(DownloadRegistry::default());
             #[cfg(desktop)]
-            app.manage(PendingUpdateState::default());
+            {
+                app.manage(PendingUpdateState::default());
+                app.manage(window_state::WindowStateManager::new(&app_data_dir));
+            }
 
             #[cfg(desktop)]
             {
-                let _ = create_browser_window(
-                    app.handle(),
-                    "main",
-                    "Crown Browser",
-                    WebviewUrl::default(),
-                    1200.0,
-                    800.0,
-                    None,
-                    false,
-                );
+                let _ = spawn_window_for_intent(app.handle(), launch_intent, true);
             }
 
             #[cfg(not(desktop))]
@@ -6263,30 +7674,58 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             #[cfg(desktop)]
-            tauri::WindowEvent::Resized(_) => {
-                let shell_label = if window.label() == "main" {
-                    "shell".to_string()
-                } else {
-                    format!("{}-shell", window.label())
-                };
-                if let Some(shell_wv) = window.app_handle().get_webview(&shell_label) {
-                    let maximized = window.is_maximized().unwrap_or(false);
-                    emit_shell_webview_event(
-                        &shell_wv,
-                        serde_json::json!({
-                            "type": "window-maximized",
-                            "maximized": maximized
-                        }),
-                    );
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                let is_minimized = window.is_minimized().unwrap_or(false);
+                let is_maximized = window.is_maximized().unwrap_or(false);
+                let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                let logical_size = window
+                    .inner_size()
+                    .ok()
+                    .map(|s| ((s.width as f64) / scale, (s.height as f64) / scale));
+                let physical_pos = window.outer_position().ok().map(|p| (p.x, p.y));
+
+                if let Some(ws_mgr) = window.try_state::<window_state::WindowStateManager>() {
+                    if let Some((changed_max, seq)) = ws_mgr.record_window_event(
+                        window.label(),
+                        is_minimized,
+                        is_maximized,
+                        physical_pos,
+                        logical_size,
+                    ) {
+                        let shell_label = if window.label() == "main" {
+                            "shell".to_string()
+                        } else {
+                            format!("{}-shell", window.label())
+                        };
+                        if let Some(shell_wv) = window.app_handle().get_webview(&shell_label) {
+                            emit_shell_webview_event(
+                                &shell_wv,
+                                serde_json::json!({
+                                    "type": "window-maximized",
+                                    "maximized": changed_max,
+                                    "seq": seq
+                                }),
+                            );
+                        }
+                    }
                 }
             }
-            tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
+            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                let is_destroyed = matches!(event, tauri::WindowEvent::Destroyed);
                 if let Some(cookie_jar) = window.try_state::<cookie_jar::SystemCookieJar>() {
                     cookie_jar.clear_ephemeral();
                 }
                 #[cfg(desktop)]
                 {
+                    let is_incog = window.label().starts_with("incognito-");
+                    if let Some(ws_mgr) = window.try_state::<window_state::WindowStateManager>() {
+                        ws_mgr.persist_on_close(window.label(), is_incog, is_destroyed);
+                    }
+                    if let Some(dl_reg) = window.try_state::<DownloadRegistry>() {
+                        dl_reg.cleanup_for_window(window.label(), is_incog);
+                    }
                     let prefix = webview_window_prefix(window.label());
+                    content_blocker::cleanup_window_webviews(&prefix);
                     if let Ok(mut guard) = webview_sync_cache().lock() {
                         guard.retain(|k, _| !k.starts_with(&prefix));
                     }
@@ -6296,6 +7735,9 @@ pub fn run() {
                     if let Ok(mut guards) = popup_guards().lock() {
                         guards.retain(|k, _| !k.starts_with(&prefix));
                     }
+                    if let Ok(mut secs) = webview_frame_secrets().lock() {
+                        secs.retain(|k, _| !k.starts_with(&prefix));
+                    }
                 }
             }
             _ => {}
@@ -6303,6 +7745,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             fetch_page_with_shield,
             download_file_native,
+            pause_download_native,
+            resume_download_native,
+            cancel_download_native,
             open_incognito_window,
             open_new_window,
             fetch_chrome_crx,

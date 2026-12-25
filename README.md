@@ -18,7 +18,7 @@ Crown separates its runtime into a lightweight, zero-framework ES6 Frontend Shel
 flowchart TB
   subgraph UI["1. Browser Shell & Stationary Viewport (src/index.html + src/css/style.css)"]
     direction LR
-    UI_Chrome["Window Chrome: Tab Strip (Top / Sidebar + Audio Mute) • Omnibox • 3-Dots App Menu • Drag-and-Slide Bookmarks Bar (`»`) • Profile Picker"]
+    UI_Chrome["Window Chrome: Tab Strip (Top / Sidebar + Audio Mute) • Omnibox • Infinite-Edge ⋮ & × Controls • Drag-and-Slide Bookmarks Bar (`»`) • Profile Picker"]
     UI_Omnibox["Omnibox Tools: Security Padlock & Site Permissions • Password Manager Key Badge • Offline SVG QR Code Generator • Command Palette (Ctrl+K)"]
     UI_Viewport["Stationary Viewport: New Tab Hub | crown:// Views | Dual Split Panes | DevTools Dock"]
     UI_Chrome --- UI_Omnibox --- UI_Viewport
@@ -30,7 +30,7 @@ flowchart TB
     ShieldJS["CrownShield Client (src/js/shield.js)<br/>URL Tracking Token Defuser, Cosmetic CSS & Per-Site Telemetry"]
     Search["SearchManager (src/js/search.js)<br/>Omnibox Parser, HTTPS-Everywhere Upgrade & Live OpenSearch Autocomplete"]
     Views["InternalViews (src/js/internal-views.js)<br/>crown://settings, crown://extensions (CWS + Built-in), History & Bookmarks (HTML/JSON)"]
-    DL["DownloadManager (src/js/downloads.js)<br/>Download Drawer, Progress Tracking & Auto File-Extension Detection"]
+    DL["DownloadManager (src/js/downloads.js)<br/>Resumable Download Drawer, Pause / Resume / Cancel Controls & Live Transfer Speed"]
     Store["Storage Engine (src/js/storage.js)<br/>Profile-Scoped Storage, Zip-Bomb Guarded CRX/ZIP Unpacker, Bookmarks & Site Permissions"]
   end
 
@@ -38,14 +38,14 @@ flowchart TB
     Invoke["window.__TAURI_INTERNALS__.invoke()"]
   end
 
-  subgraph RustCore["4. Native Rust & WebView2 Core (src-tauri/src/)"]
-    ChildWV["Native Child WebView2 Engine (lib.rs)<br/>Per-Tab Chromium Webviews • Win32 SetWindowRgn Overlay Cutouts • OAuth Popups & InPrivate Isolation"]
-    NetShield["WebResourceRequested Network Filter (lib.rs)<br/>OS-Level Ad/Tracker Blocking • DNT & Sec-GPC Headers • YouTube Ad-Payload Stripping"]
-    SSRFGuard["SSRF, Port & Anti-DNS-Rebinding Firewall (lib.rs)<br/>Pre/Post-Connect IP Verification (remote_addr) • Blocks Loopback, RFC1918, Link-Local & Unsafe Ports"]
+  subgraph RustCore["4. Native Rust & OS WebView Core (src-tauri/src/)"]
+    ChildWV["Native Child WebView Engine (lib.rs)<br/>Per-Tab Native Webviews • Win32 SetWindowRgn Overlay Cutouts • OAuth Popups & InPrivate Isolation"]
+    NetShield["Cross-Platform Native Network Filter (lib.rs + content_blocker.rs + content_blocker_macos.m)<br/>Windows WebResourceRequested • macOS WKContentRuleList • Linux WebKitUserContentFilter • DNT/GPC"]
+    SSRFGuard["SSRF, Port & Pinned-DNS Firewall (lib.rs)<br/>SsrfSafeDnsResolver + Per-Hop Redirect & Post-Connect remote_addr() Verification • Blocks Loopback, RFC1918, Link-Local, Class E & Unsafe Ports"]
     Vault["CryptoVault & OS Auth Engine (crypto_vault.rs + os_auth.rs)<br/>AES-256-GCM v3 AAD Vault (Profile+Level Bound) • Windows Hello / CredUI SID / macOS Touch ID / Linux Polkit Verification • Zero-Exposure Pending Store"]
     CookieJar["Selective Ephemeral Cookie Jar (cookie_jar.rs)<br/>COMPROMISE / TOTAL_WIPE / PERSIST_ALL Modes • Domain Whitelist & Exit Purge"]
     SuggestAPI["fetch_search_suggestions() & fetch_chrome_crx() (lib.rs)<br/>Live OpenSearch Autocomplete & Chrome Web Store CRX3/CRX2 Binary Streamer"]
-    NativeDL["download_file_native() & Multi-Window Spawner (lib.rs)<br/>250 MB Chunked Disk Streamer • Frameless Tab Tear-Off & Isolated Incognito Windows"]
+    NativeDL["Resumable Downloader, Window State & Jump List (lib.rs + window_state.rs + windows_shell.rs)<br/>HTTP Range + If-Range Pause/Resume • Persistent Geometry/Maximized Restore • Windows Taskbar Jump List + SID-Restricted Single-Instance IPC"]
   end
 
   UI_Viewport --> App
@@ -92,15 +92,17 @@ sequenceDiagram
 ### Native Child WebView2 & Memory Saver Engine
 * **Real Chromium Child Webviews (No `<iframe>` Limitations)**: On desktop, every web tab runs inside a dedicated Tauri v2 child WebView2 instance (`WebviewUrl::External`) using the OS-installed WebView2 runtime. Modern JS-heavy apps, logins, OAuth popups (`Sign in with Google/GitHub`), PDFs, and `X-Frame-Options` / `CSP` sites work natively just like Chrome/Edge without bundling a 150 MB+ browser binary.
 * **Win32 `SetWindowRgn` Live Overlay Cutouts**: Floating menus, Shield popovers, Site Info, QR codes, and Drawers punch exact cutout regions in the child WebView2 HWND so the live webpage stays visible behind them.
-* **Native Frameless Windowing, Per-Profile Isolation & Native Browsing Data Wipe**: Custom frameless titlebar with native `window_start_dragging`, live **Maximize / Restore Down** button sync across Aero Snap, double-click, and drag, isolated per-profile WebView2 `web_profiles/<profile_id>` directories and Hardware Vault partitions so logins never leak across profiles, and real `ICoreWebView2Profile2::ClearBrowsingData` / `CookieManager` wipes for signing out and resetting cached recommendations.
+* **Native Frameless Windowing, Persistent Window State, Windows Taskbar Jump List & Fitts's Law Edge Targets**: Custom frameless titlebar with native `window_start_dragging`, live **Maximize / Restore Down** button sync (with monotonic event sequencing), **persistent window size/position & maximized state restore** across sessions (`window_state.rs`, mixed-DPI multi-monitor safe, inherited automatically by New Windows & Incognito windows without Incognito writing to disk), **Windows Taskbar Jump List** (`windows_shell.rs`: right-click taskbar for *New window* and *New Incognito window* backed by a current-user-SID-restricted overlapped Named Pipe single-instance forwarder), Chrome-style flush infinite-edge hit targets (sleek `38px × 100%` top-right `×` close button and right-edge-flush `⋮` menu hitbox with centered `30×30` hover pill), isolated per-profile WebView2 `web_profiles/<profile_id>` directories and Hardware Vault partitions, and real `ICoreWebView2Profile2::ClearBrowsingData` / `CookieManager` wipes.
 * **Memory Saver & Tab Hibernation**: Automatically hibernates inactive background tabs by closing their child webviews while preserving full tab state, pinned status, and navigation history, and restores them on focus according to your chosen policy (*Balanced* default `2` live tabs, *Moderate* `5`, or *Maximum* `1`).
 * **Manual Tab Hibernation**: Right-click any background tab to immediately unload its webview via **Hibernate Tab**.
 * **Distraction-Free Reader Mode (`Alt+R`)**: Strips away page scripts, ads, and layout frames on web articles using live DOM extraction. Features clean, zero-emoji typography, font family & size controls, and an atmospheric theme engine linked to your browser settings with dark, sepia, and light modes.
 * **Real-Time In-Page Navigation & Full URL Sync**: Deep article and SPA navigations (`pushState`, `replaceState`, `popstate`, `hashchange`, native `wv.url()`, `on_document_title_changed`, `sync_tab_webview`) sync in real time to the Omnibox, per-tab back/forward history stacks, bookmarking, and offline QR code generation while preserving complete URL paths.
 
 ### Crown Shield Guard & Cloudflare-Grade Security Hardening
-* **WebView2 `WebResourceRequested` Network Interception & Anti-Adblock Shims**: Outbound subresource requests (`<script>`, `<img>`, `<iframe>`, `fetch`, `XHR`, beacons) are intercepted at the native WebView2 network layer (`ICoreWebView2::AddWebResourceRequestedFilter`) using `ShieldRuntimeState` synced from `shield.js`, serving valid `application/javascript` redirect shims (`shield_mock_response_for_url` / `StaticBytesStream` for `ad_status.js` and `adsbygoogle.js`) alongside `DNT: 1` and `Sec-GPC: 1` header injection, YouTube ad/enforcement payload stripping (`adPlacements`, `playerAds`, `adSlots`, `enforcementMessageViewModel`, `bkaEnforcementMessageViewModel`), interruption toast suppression (`3037019`), and enforcement dialog dismissal with safe playback auto-resume.
-* **Comprehensive IPv4/IPv6 SSRF, Port Firewall & Post-Connect Anti-DNS-Rebinding**: Blocks loopback, RFC 1918 private networks, RFC 6598 shared space, cloud metadata (`169.254.169.254`), IPv4-mapped IPv6 (`::ffff:0:0/96`), IPv6 Unique Local (`fc00::/7`), and Link-Local (`fe80::/10`) across **every intermediate HTTP redirect hop** AND verifies the post-connect socket `remote_addr()` to defeat DNS-rebinding attacks, alongside a native port firewall (`is_unsafe_network_port`) blocking unsafe protocol ports (SSH 22, SMTP 25, DNS 53, Redis 6379, Memcached 11211, MongoDB 27017, MySQL 3306, PostgreSQL 5432).
+* **Cross-Platform Native Network Interception (Windows WebView2 + macOS `WKContentRuleList` + Linux `WebKitUserContentFilter`)**:
+  * **Windows (`WebView2`)**: Intercepts subresources (`<script>`, `<img>`, `<iframe>`, `fetch`, `XHR`, beacons) via `ICoreWebView2::AddWebResourceRequestedFilter` with valid `application/javascript` anti-adblock shims (`ad_status.js`, `adsbygoogle.js`), `DNT: 1` / `Sec-GPC: 1` headers, and YouTube ad/enforcement stripping.
+  * **macOS (`WKWebView`) & Linux (`WebKitGTK`)**: Shared Rust WebKit Content Blocker compiler (`content_blocker.rs` + `content_blocker_macos.m`) compiles `ShieldRuntimeState` into strict WebKit `URLFilterParser`-compliant JSON rule lists attached directly to `WKUserContentController` (`WKContentRuleListStore`) and `WebKitUserContentManager` (`UserContentFilterStore` with `0o700` owner-only storage), blocking third-party ad/tracker subresources at the native WebKit network layer while automatically exempting YouTube CDNs, vetted OAuth IdPs, and per-site disabled domains (strictly stripped in Incognito).
+* **Comprehensive IPv4/IPv6 SSRF, Port Firewall & Pinned-DNS Anti-DNS-Rebinding**: Blocks loopback, RFC 1918 private networks, RFC 6598 shared space, IANA `192.0.0.0/24`, Class E `240.0.0.0/4`, cloud metadata (`169.254.169.254`), IPv4-mapped/compatible IPv6, NAT64, 6to4, Teredo, ULA (`fc00::/7`), and Link-Local (`fe80::/10`) across **every intermediate HTTP redirect hop** via a pinning `SsrfSafeDnsResolver` + post-connect `remote_addr()` verification, alongside a native port firewall (`is_unsafe_network_port`).
 * **Cross-Platform Hardware-Backed AES-256-GCM Password Manager (`crypto_vault.rs` + `os_auth.rs`)**: Full Chrome-style Password Manager (`⋮ → Passwords` / `crown://settings#passwords`, automatic HTTPS login capture with zeroized Rust `PendingCredentialStore`, and exact-origin HTTPS Omnibox Key autofill) encrypted locally with `ring` AES-256-GCM, 96-bit CSPRNG nonces, v3 AAD binding (`crown-vault-v3:<profile_id>:<security_level>`), Windows DPAPI / macOS Keychain / Linux Secret Service master-key sealing, and **per-action native OS user authentication** (Windows Hello / CredUI + `TokenUser` SID verification, macOS `LAContext` Touch ID / Login Password, Linux `/usr/bin/pkcheck` Polkit with PID+start-time+UID) enforced in Rust before every reveal, copy, edit, delete, or security downgrade.
 * **Native OAuth Popup Continuity & Per-Site Popup Controls**: Preserves `window.opener` for vetted Identity Provider popups (Google, Microsoft, Apple, GitHub, Auth0, Discord, Firebase Auth) with per-profile `PopupPermissionState`, authenticated `top_secret` vs `frame_secret` bridge isolation (`NATIVE_POST` bound at init), `"Allow once"` and `"Always allow"` actions on popup-blocked notifications, and an Omnibox padlock Pop-ups toggle while still blocking ads, trackers, and SSRF targets unconditionally.
 * **Selective Ephemeral Cookie Jar (`cookie_jar.rs`)**: Configurable cookie retention modes (`COMPROMISE` whitelist-based default, `TOTAL_WIPE` ephemeral session-only, and `PERSIST_ALL`), domain-level cookie inspection, and automatic purge on browser exit.
@@ -155,7 +157,7 @@ sequenceDiagram
 * **`crown://newtab`**: Customizable start page featuring live search autocomplete, a Brave-style **8-per-page (4×2) paginated shortcuts & auto-frequent sites grid** (zero hardcoded default bookmarks or shortcuts, exact-link deduplication preserving distinct subdomains), Crown Shield Guard telemetry, and custom wallpapers.
 * **`crown://history`**: Chronological browsing timeline with real-time search filtering, dynamic site favicons, date-grouped entries, single-item deletion, and an **In-App Clear Browsing Data Modal** with time-range selection.
 * **`crown://bookmarks`**: Visual bookmark manager with **Netscape HTML (`bookmarks.html`) & JSON Export/Import**, inline bookmark editing, right-click context menus, and pointer **drag-and-slide reordering** across both the **Bookmarks Bar** and the automatic Chrome-style overflow (`»`) menu.
-* **Native OS Download Manager**: Streams files directly to the host OS `Downloads` directory (`download_file_native`) with automatic collision-safe naming (`file (1).ext`) so existing files are never overwritten.
+* **Resumable Native OS Download Manager**: Streams files directly to the host OS `Downloads` directory (`download_file_native`, `pause_download_native`, `resume_download_native`, `cancel_download_native`) via `.crownpart` partial files with RFC 9110 `HTTP Range` + `If-Range` (`ETag`/`Last-Modified`) resume after network interruptions or manual Pause, atomic `O_NOFOLLOW`/`create_new` reservation, Unicode BiDi RLO & Windows reserved-device filename hardening, and collision-safe naming (`file (1).ext`).
 
 ---
 
@@ -232,17 +234,21 @@ Crown/
 │   ├── Cargo.toml              # Rust crate manifest (`crown_lib`)
 │   ├── tauri.conf.json         # Tauri v2 window parameters & strict CSP policy
 │   ├── build.rs                # Native build hook
-│   ├── icons/                  # Production asset suite (.ico, .icns, Android mipmaps)
+│   ├── icons/                      # Production asset suite (.ico, .icns, incognito.ico, Android mipmaps)
 │   └── src/
-│       ├── lib.rs              # SSRF/Redirect/DNS-Rebinding guard, Shield proxy, Popup/OAuth & Vault IPC
-│       ├── crypto_vault.rs     # Hardware-backed AES-256-GCM v3 AAD vault & zeroized pending store
-│       ├── os_auth.rs          # Native OS user verification (Windows Hello/SID, macOS Touch ID, Linux Polkit)
-│       ├── os_auth_macos.m     # macOS LocalAuthentication Objective-C shim
-│       ├── cookie_jar.rs       # Selective ephemeral cookie policy engine
-│       └── main.rs             # Application entry point
-├── .github/workflows/          # Cross-platform GitHub Actions CI, tag-synced versions & serialized signed releases
-├── docs/                       # Promotional website (dynamic GitHub Releases version/installer hydration) & Privacy Policy
-├── test/                       # Mandatory automated production unit test suite (93 JS + 24 Rust tests)
+│       ├── lib.rs                  # SSRF/Pinned-DNS guard, Shield proxy, Resumable Downloader, Popup/OAuth & Vault IPC
+│       ├── content_blocker.rs      # Shared WebKit JSON Content Blocker compiler + macOS/Linux native FFI bridges
+│       ├── content_blocker_macos.m # macOS WKContentRuleListStore Objective-C shim with generation guards
+│       ├── window_state.rs         # Persistent multi-monitor window geometry & maximized state manager
+│       ├── windows_shell.rs        # Windows Taskbar Jump List COM bridge & SID-restricted single-instance Named Pipe
+│       ├── crypto_vault.rs         # Hardware-backed AES-256-GCM v3 AAD vault & zeroized pending store
+│       ├── os_auth.rs              # Native OS user verification (Windows Hello/SID, macOS Touch ID, Linux Polkit)
+│       ├── os_auth_macos.m         # macOS LocalAuthentication Objective-C shim
+│       ├── cookie_jar.rs           # Selective ephemeral cookie policy engine
+│       └── main.rs                 # Application entry point
+├── .github/workflows/              # Cross-platform GitHub Actions CI, tag-synced versions & serialized signed releases
+├── docs/                           # Promotional website (dynamic GitHub Releases version/installer hydration) & Privacy Policy
+├── test/                           # Mandatory automated production unit test suite (96 JS + 31 Rust tests)
 │   ├── runner.js               # Zero-dependency sequential test runner (runs on `npm run build`)
 │   ├── setup.js                # Headless DOM & Web API test environment harness
 │   └── unit/                   # Feature & security unit test suites

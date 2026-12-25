@@ -1,6 +1,6 @@
 {
   "name": "crown-browser",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Crown — Ultra-lightweight, highly customizable modern browser with built-in Brave-inspired ad & tracker shields for Desktop and Android",
   "main": "src/index.html",
   "type": "module",

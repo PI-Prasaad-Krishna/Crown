@@ -497,3 +497,219 @@ fn oauth_popup_and_shell_label_guards_reject_spoofing() {
     assert!(crown_lib::is_shell_webview_label("incognito-1-shell"));
     assert!(!crown_lib::is_shell_webview_label("main-p-default-tab-foo-shell"));
 }
+
+#[test]
+fn webkit_content_blocker_rules_are_valid_and_webkit_compliant() {
+    assert!(crown_lib::content_blocker::is_valid_content_blocker_domain("doubleclick.net"));
+    assert!(crown_lib::content_blocker::is_valid_content_blocker_domain("sub-1.ads.example.com."));
+    assert!(!crown_lib::content_blocker::is_valid_content_blocker_domain("evil.*"));
+    assert!(!crown_lib::content_blocker::is_valid_content_blocker_domain("a|b.com"));
+    assert!(!crown_lib::content_blocker::is_valid_content_blocker_domain("foo/bar.com"));
+    assert!(!crown_lib::content_blocker::is_valid_content_blocker_domain("bad..example.com"));
+    assert!(!crown_lib::content_blocker::is_valid_content_blocker_domain("-bad.example.com"));
+    assert!(!crown_lib::content_blocker::is_valid_content_blocker_domain("localhost"));
+
+    // Disabled shields -> None
+    let mut off_cfg = ShieldRuntimeConfig::default();
+    off_cfg.shields_enabled = false;
+    assert!(crown_lib::content_blocker::build_webkit_content_rule_list(&off_cfg).is_none());
+
+    // Enabled shields + per-site exemption + protected domain injection + 2500 custom domains
+    let mut cfg = ShieldRuntimeConfig::default();
+    cfg.ad_domains.insert("accounts.google.com".to_string());
+    cfg.ad_domains.insert("googlevideo.com".to_string());
+    cfg.ad_domains.insert("evil.*|inject".to_string());
+    for i in 0..2500 {
+        cfg.ad_domains.insert(format!("aaa-custom-{}.example.test", i));
+    }
+    cfg.per_site_shields.insert("news.example.com".to_string(), false);
+    cfg.per_site_shields.insert("strict.example.com".to_string(), true);
+    cfg.per_site_shields.insert("bad/site".to_string(), false);
+
+    let (rule_id, json) = crown_lib::content_blocker::build_webkit_content_rule_list(&cfg)
+        .expect("should compile WebKit content rules");
+    assert!(rule_id.starts_with("crown-shield-"));
+    assert_eq!(rule_id.len(), "crown-shield-".len() + 16);
+
+    let rules: Vec<serde_json::Value> = serde_json::from_str(&json).expect("valid JSON array");
+    assert!(!rules.is_empty());
+    assert!(rules.len() <= 2000);
+
+    let mut has_doubleclick = false;
+    let mut has_ga = false;
+    for rule in &rules {
+        let uf = rule["trigger"]["url-filter"].as_str().unwrap();
+        // WebKit URLFilterParser strictly forbids '|' disjunction and mid-group '$'
+        assert!(!uf.contains('|'), "WebKit forbids '|' in url-filter: {}", uf);
+        assert!(!uf.contains('$'), "WebKit forbids mid-group '$' in url-filter: {}", uf);
+        assert!(!uf.contains("googlevideo"), "Protected CDN must never be blocked");
+        assert!(!uf.contains("accounts\\.google\\.com"), "Protected OAuth IdP must never be blocked");
+        if uf.contains("doubleclick\\.net") {
+            has_doubleclick = true;
+        }
+        if uf.contains("google-analytics\\.com") {
+            has_ga = true;
+        }
+        let unless = rule["trigger"]["unless-domain"].as_array().unwrap();
+        assert_eq!(unless.len(), 1);
+        assert_eq!(unless[0].as_str().unwrap(), "*news.example.com");
+    }
+    assert!(has_doubleclick, "Core built-in ad domains must not be evicted by custom domains");
+    assert!(has_ga, "Core built-in tracker domains must not be evicted by custom domains");
+}
+
+#[test]
+fn parse_content_range_header_enforces_rfc9110_and_case_insensitivity() {
+    assert_eq!(parse_content_range_header("bytes 100-199/500"), Some((100, 199, Some(500))));
+    assert_eq!(parse_content_range_header("Bytes 0-99/*"), Some((0, 99, None)));
+    assert_eq!(parse_content_range_header("BYTES 50-50/100"), Some((50, 50, Some(100))));
+
+    // Malformed / invalid ranges must fail closed
+    assert_eq!(parse_content_range_header("bytes 200-100/500"), None);
+    assert_eq!(parse_content_range_header("bytes 0-500/500"), None);
+    assert_eq!(parse_content_range_header("items 0-5/10"), None);
+    assert_eq!(parse_content_range_header("bytes */500"), None);
+    assert_eq!(parse_content_range_header(""), None);
+}
+
+#[test]
+fn sanitize_filename_blocks_reserved_devices_bidi_rlo_and_trailing_dots() {
+    assert!(sanitize_filename("CON .txt").starts_with("crown-"));
+    assert!(sanitize_filename("NUL.bin").starts_with("crown-"));
+    assert!(sanitize_filename("CONIN$").starts_with("crown-"));
+    assert!(sanitize_filename("COM0.log").starts_with("crown-"));
+    assert_eq!(sanitize_filename(". ."), "crown-download.bin");
+    assert_eq!(sanitize_filename(". .. ."), "crown-download.bin");
+
+    let bidi = sanitize_filename("invoice_\u{202E}fdp.exe");
+    assert!(!bidi.contains('\u{202E}'), "Unicode BiDi RLO must be stripped");
+    assert_eq!(bidi, "invoice_fdp.exe");
+
+    let long_name = format!("{}.exe", "a".repeat(190));
+    let safe_long = sanitize_filename(&long_name);
+    assert!(safe_long.chars().count() <= 180);
+    assert!(safe_long.ends_with(".exe"));
+    assert!(!safe_long.ends_with('.'));
+}
+
+#[test]
+fn ssrf_blocks_iana_protocol_and_class_e_ranges() {
+    assert!(is_restricted_network_host("192.0.0.1"));
+    assert!(is_restricted_network_host("240.0.0.1"));
+    assert!(is_restricted_network_host("255.255.255.255"));
+}
+
+#[test]
+fn window_state_preserves_restored_bounds_across_maximize_minimize_and_teardown() {
+    let tmp = std::env::temp_dir().join(format!(
+        "crown_winstate_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mgr = crown_lib::window_state::WindowStateManager::new(&tmp);
+    let init = crown_lib::window_state::LaunchWindowGeometry {
+        width: 1200.0,
+        height: 800.0,
+        physical_position: Some((100, 100)),
+        maximized: false,
+    };
+    mgr.register_window("main", &init);
+
+    // User resizes to custom restored size
+    assert_eq!(
+        mgr.record_window_event("main", false, false, Some((140, 90)), Some((1050.0, 700.0))),
+        None
+    );
+
+    // User maximizes -> transitions false->true (seq=1), MUST keep restored 1050x700 @ (140, 90)
+    assert_eq!(
+        mgr.record_window_event("main", false, true, Some((-8, -8)), Some((1920.0, 1040.0))),
+        Some((true, 1))
+    );
+    // Repeated resize while maximized is deduplicated (returns None)
+    assert_eq!(
+        mgr.record_window_event("main", false, true, Some((-8, -8)), Some((1920.0, 1040.0))),
+        None
+    );
+
+    // Minimized window events are ignored completely
+    assert_eq!(
+        mgr.record_window_event("main", true, false, Some((-32000, -32000)), Some((0.0, 0.0))),
+        None
+    );
+
+    // CloseRequested persists true maximized state; subsequent teardown Resized + Destroyed cannot corrupt it
+    mgr.persist_on_close("main", false, false);
+    assert_eq!(
+        mgr.record_window_event("main", false, false, Some((10, 10)), Some((640.0, 540.0))),
+        None
+    );
+    mgr.persist_on_close("main", false, true);
+
+    // Incognito window inherits saved state and closing it never overwrites disk state
+    let incog_geom = mgr.resolve_launch_geometry(None, &[], None, false);
+    assert!(incog_geom.maximized);
+    assert_eq!(incog_geom.width, 1050.0);
+    assert_eq!(incog_geom.height, 700.0);
+    mgr.register_window("incognito-1", &incog_geom);
+    let _ = mgr.record_window_event("incognito-1", false, false, Some((50, 50)), Some((800.0, 600.0)));
+    mgr.persist_on_close("incognito-1", true, true);
+
+    // Fresh manager loaded from disk preserves main's exact maximized + restored geometry
+    let reloaded = crown_lib::window_state::WindowStateManager::new(&tmp);
+    let snap = reloaded.saved_snapshot();
+    assert!(snap.maximized);
+    assert_eq!(snap.width, 1050.0);
+    assert_eq!(snap.height, 700.0);
+    assert_eq!(snap.x, Some(140));
+    assert_eq!(snap.y, Some(90));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn window_state_handles_mixed_dpi_negative_monitors_and_unplugged_fallback() {
+    use crown_lib::window_state::{clamp_geometry_to_monitors, PhysicalMonitorRect, SavedWindowState};
+
+    let primary = PhysicalMonitorRect { x: 0, y: 0, width: 1920, height: 1080, scale_factor: 1.0 };
+    let left_neg = PhysicalMonitorRect { x: -2560, y: 0, width: 2560, height: 1440, scale_factor: 1.5 };
+    let right_4k = PhysicalMonitorRect { x: 1920, y: 0, width: 3840, height: 2160, scale_factor: 2.0 };
+    let all_monitors = [primary, left_neg, right_4k];
+
+    // Negative-X left monitor preserved without clamping to 0
+    let on_left = SavedWindowState { width: 1100.0, height: 750.0, x: Some(-2000), y: Some(120), maximized: false };
+    let res_left = clamp_geometry_to_monitors(&on_left, &all_monitors, None, false);
+    assert_eq!(res_left.physical_position, Some((-2000, 120)));
+
+    // 200% right 4K monitor stays on right monitor (no mixed-DPI overlap onto primary)
+    let on_right = SavedWindowState { width: 1200.0, height: 800.0, x: Some(2200), y: Some(100), maximized: false };
+    let res_right = clamp_geometry_to_monitors(&on_right, &all_monitors, None, false);
+    assert_eq!(res_right.physical_position, Some((2200, 100)));
+
+    // Unplugging right 4K monitor safely centers onto primary
+    let res_unplugged = clamp_geometry_to_monitors(&on_right, &[primary], None, false);
+    assert_eq!(res_unplugged.physical_position, None);
+    assert!(res_unplugged.width <= 1920.0);
+}
+
+#[test]
+fn launch_intent_and_crx_redirect_allowlist_enforce_strict_bounds() {
+    use crown_lib::windows_shell::{parse_launch_intent, strip_windows_verbatim_prefix, LaunchIntent};
+
+    assert_eq!(parse_launch_intent(["Crown.exe"]), LaunchIntent::Default);
+    assert_eq!(parse_launch_intent(["Crown.exe", "--new-window"]), LaunchIntent::NewWindow);
+    assert_eq!(parse_launch_intent(["Crown.exe", "--incognito"]), LaunchIntent::NewIncognito);
+    assert_eq!(parse_launch_intent(["Crown.exe", "--new-window", "--incognito"]), LaunchIntent::NewIncognito);
+    assert_eq!(parse_launch_intent(["Crown.exe", "--evil=foo", "javascript:alert(1)"]), LaunchIntent::Default);
+
+    assert_eq!(strip_windows_verbatim_prefix("\\\\?\\C:\\Program Files\\Crown\\Crown.exe"), "C:\\Program Files\\Crown\\Crown.exe");
+    assert_eq!(strip_windows_verbatim_prefix("\\\\?\\UNC\\srv\\share\\Crown.exe"), "\\\\srv\\share\\Crown.exe");
+
+    assert!(is_allowed_crx_redirect_url(&url::Url::parse("https://clients2.google.com/service/update2/crx").unwrap()));
+    assert!(is_allowed_crx_redirect_url(&url::Url::parse("https://clients2.googleusercontent.com/crx/blobs/abc").unwrap()));
+    assert!(!is_allowed_crx_redirect_url(&url::Url::parse("http://clients2.google.com/a").unwrap()));
+    assert!(!is_allowed_crx_redirect_url(&url::Url::parse("https://clients2.google.com:8443/a").unwrap()));
+    assert!(!is_allowed_crx_redirect_url(&url::Url::parse("https://evil.example/ext.crx").unwrap()));
+}

@@ -550,4 +550,26 @@ suite('Feature: In-Page Full URL Synchronization & Emoji-Free Reader Mode', () =
       'Must block file: URIs dropped across windows'
     );
   });
+
+  test('Fitts\'s Law edge hit targets, native WebKit blocker, and website privacy disclosure are enforced', () => {
+    const css = fs.readFileSync(path.join(repoRoot, 'src/css/style.css'), 'utf8');
+    const privacyHtml = fs.readFileSync(path.join(repoRoot, 'docs/privacy.html'), 'utf8');
+    const docsIndex = fs.readFileSync(path.join(repoRoot, 'docs/index.html'), 'utf8');
+    const blockerRs = fs.readFileSync(path.join(repoRoot, 'src-tauri/src/content_blocker.rs'), 'utf8');
+
+    // Window controls keep sleek 38px width while extending flush to top-right corner
+    assertTrue(css.includes('width: 38px;\n  height: 100%;') || css.includes('width: 38px;\r\n  height: 100%;'), 'Window control buttons must be 38px wide and 100% height');
+    assertTrue(css.includes('#settings-menu-btn::before'), '#settings-menu-btn must preserve centered hover pill via ::before');
+    assertTrue(css.includes('top: calc(var(--cr-tab-height) + var(--cr-toolbar-height) + 2px);'), 'App menu and downloads drawer must anchor cleanly below navbar');
+
+    // Privacy policy accurately discloses cookieless Vercel Web Analytics on website vs zero telemetry in app
+    assertTrue(privacyHtml.includes('Vercel Web Analytics'), 'docs/privacy.html must disclose cookieless Vercel Web Analytics');
+    assertTrue(privacyHtml.includes('collects zero telemetry'), 'docs/privacy.html must clarify Crown app collects zero telemetry');
+    assertTrue(docsIndex.includes('"softwareVersion": "1.2.0"'), 'docs/index.html fallback JSON-LD version must match 1.2.0');
+
+    // Native WebKit blocker module compiles strict WebKit-safe url-filters
+    assertTrue(blockerRs.includes('build_webkit_content_rule_list'), 'content_blocker.rs must expose build_webkit_content_rule_list');
+    assertTrue(blockerRs.includes('crown_macos_apply_content_rules'), 'content_blocker.rs must wire macOS WKContentRuleList FFI');
+    assertTrue(blockerRs.includes('UserContentFilterStore'), 'content_blocker.rs must wire Linux WebKitGTK UserContentFilterStore');
+  });
 });

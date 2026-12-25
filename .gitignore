@@ -85,9 +85,14 @@ $RECYCLE.BIN/
 captures/
 *.aar
 
-# Local Runtime Security Files (if created during local execution)
+# Local Runtime Security & State Files (if created during local execution)
 vault.enc
+vaults/
 persistent_cookies.json
 .master_hardware_key
+window_state.json
+*.crownpart
+webkit_filters/
+web_profiles/
 .hallmark
-brag-output
+brag-output/

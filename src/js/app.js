@@ -33,8 +33,8 @@ class CrownApp {
     // Auto-Updater State
     this.updateState = {
       status: 'idle',
-      currentVersion: '1.1.0',
-      latestVersion: '1.1.0',
+      currentVersion: '1.2.0',
+      latestVersion: '1.2.0',
       body: '',
       date: '',
       downloadedBytes: 0,
@@ -490,6 +490,10 @@ class CrownApp {
   _onNativeWebviewEvent(evt) {
     if (!evt || typeof evt !== 'object') return;
     if (evt.type === 'window-maximized') {
+      if (typeof evt.seq === 'number') {
+        if (evt.seq < (this._lastWinMaxSeq || 0)) return;
+        this._lastWinMaxSeq = evt.seq;
+      }
       this._syncMaximizeButton(Boolean(evt.maximized));
       return;
     }
@@ -524,11 +528,34 @@ class CrownApp {
       return;
     }
 
+    if (evt.type === 'download-progress') {
+      this.downloadManager?.handleNativeProgress?.(evt);
+      return;
+    }
+
     if (evt.type === 'update-progress') {
-      this.updateState.status = evt.stage || 'downloading';
-      if (typeof evt.downloadedBytes === 'number') this.updateState.downloadedBytes = evt.downloadedBytes;
+      const stageRank = { downloading: 1, verifying: 2, ready: 3 };
+      const nextStage = evt.stage || 'downloading';
+      const nextRank = stageRank[nextStage] || 0;
+      if (!nextRank) return;
+      // Ignore late async eval() progress events once the updater has exited active stages (e.g. 'error')
+      const curStatus = this.updateState.status;
+      if (curStatus !== 'downloading' && curStatus !== 'verifying' && curStatus !== 'ready' && curStatus !== 'available') {
+        return;
+      }
+      const curRank = stageRank[curStatus] || 0;
+      // Never let a late async eval() event regress the updater UI (e.g. verifying arriving after ready)
+      if (curRank > 0 && nextRank < curRank) {
+        return;
+      }
+      this.updateState.status = nextStage;
+      if (typeof evt.downloadedBytes === 'number') {
+        this.updateState.downloadedBytes = Math.max(this.updateState.downloadedBytes || 0, evt.downloadedBytes);
+      }
       if (evt.totalBytes !== undefined) this.updateState.totalBytes = evt.totalBytes;
-      if (typeof evt.percent === 'number') this.updateState.percent = evt.percent;
+      if (typeof evt.percent === 'number') {
+        this.updateState.percent = Math.max(this.updateState.percent || 0, evt.percent);
+      }
       this._notifyUpdateUi();
       return;
     }
@@ -1134,6 +1161,9 @@ class CrownApp {
 
   async installPendingUpdate() {
     if (!window.__TAURI_INTERNALS__?.invoke) return;
+    if (this.updateState.status === 'downloading' || this.updateState.status === 'verifying' || this.updateState.status === 'ready') {
+      return;
+    }
     this.updateState = {
       ...this.updateState,
       status: 'downloading',
@@ -1146,6 +1176,14 @@ class CrownApp {
 
     try {
       await window.__TAURI_INTERNALS__.invoke('install_update');
+      // Guarantee transition to 'ready' even if an async verifying eval() arrived out of order
+      this.updateState = {
+        ...this.updateState,
+        status: 'ready',
+        percent: 100,
+        error: ''
+      };
+      this._notifyUpdateUi();
     } catch (err) {
       const msg = String(err || 'Update download failed');
       this.updateState = {
@@ -3260,6 +3298,18 @@ class CrownApp {
       this.renderShortcuts(true);
     }
 
+    if (clearDownloads) {
+      const nowMs = Date.now();
+      const cutoffMap = {
+        '1h': nowMs - 3600 * 1000,
+        '24h': nowMs - 24 * 3600 * 1000,
+        '7d': nowMs - 7 * 24 * 3600 * 1000,
+        '30d': nowMs - 30 * 24 * 3600 * 1000,
+        all: 0
+      };
+      this.downloadManager?.clearByTimeRange?.(cutoffMap[rangeVal] ?? 0);
+    }
+
     if (clearShield) {
       shield.globalStats = {
         adsBlockedTotal: 0,
@@ -3652,12 +3702,23 @@ class CrownApp {
       if (typeof data.tabId === 'string' && data.tabId && data.tabId !== senderTab.id) return;
 
       if (data.type === 'crown:shield-block') {
+        const now = Date.now();
+        if (!this._iframeShieldBlockWindow || now - this._iframeShieldBlockWindow.ts >= 1000) {
+          this._iframeShieldBlockWindow = { ts: now, count: 0 };
+        }
+        if (this._iframeShieldBlockWindow.count >= 40) return;
+        this._iframeShieldBlockWindow.count += 1;
         const domain = shield._cleanHostname(senderTab.url);
         const kind = data.kind === 'tracker' ? 'tracker' : 'ad';
         const target = String(data.target || data.url || domain).slice(0, 120);
         shield._recordBlock(domain, kind, target, senderTab.isIncognito);
-        this.updateShieldButton();
-        this.renderDefenseHub();
+        if (!this._iframeShieldRaf) {
+          this._iframeShieldRaf = requestAnimationFrame(() => {
+            this._iframeShieldRaf = null;
+            this.updateShieldButton();
+            this.renderDefenseHub();
+          });
+        }
       } else if (data.type === 'crown:page-nav' && typeof data.url === 'string') {
         if (Storage.isSafeUrl(data.url, false)) {
           this.navigateTo(data.url, senderTab.id);
@@ -4404,6 +4465,7 @@ class CrownApp {
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         document.getElementById('downloads-drawer')?.classList.toggle('open');
+        this.downloadManager?.renderDrawer?.();
       } else if (e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i')) {
         e.preventDefault();
         this.toggleDevTools();

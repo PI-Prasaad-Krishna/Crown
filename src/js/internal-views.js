@@ -525,7 +525,7 @@ export const InternalViews = {
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               <div class="settings-about-meta">
                 <span>About Crown</span>
-                <small>v${this._escape(window.crown?.getUpdateState?.()?.currentVersion || '1.1.0')}</small>
+                <small>v${this._escape(window.crown?.getUpdateState?.()?.currentVersion || '1.2.0')}</small>
               </div>
             </button>
           </div>
